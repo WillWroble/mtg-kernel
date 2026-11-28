@@ -212,7 +212,7 @@ def train(model: Model, header: dict, arrays: dict) -> dict:
             hi = min(lo + TRAIN_BATCH, len(graphs))
             policy, value = gae_loss(net, plan(graphs[lo:hi], config, model.device, masks[lo:hi]), rows[lo:hi], batch)
             (policy + coefficient * value).backward()
-            policy_term, value_term = policy_term + float(policy), value_term + float(value)
+            policy_term, value_term = policy_term + policy.item(), value_term + value.item()
         for group in opt.param_groups:
             group["lr"] = header["lr"]
         opt.step()
