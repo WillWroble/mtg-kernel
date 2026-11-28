@@ -25,3 +25,19 @@ The two Rust findings come from source inspection. Runtime regression checks and
 End to end (kernel build at the fixes plus `entities_init_v1 smoke` and the arm checks; prepared updates also needed their preparation telemetry in the receipt, fixed after `f4a3e5844`): the smoke run (two collect-update-resume rounds) passes, and each arm completes two iterations of its real nine-deck block-1 config through `native_expanded_training_run_v1` with 2 workers, so the per-group dropout runs across a split batch. The launcher check was repeated after the arms got separate worker counts (net-8 2, entities the rest), with the same results.
 
 Later changes the findings' checks predate (each rechecked by the smoke run and two real iterations per arm, losses unchanged): training forwards pack 16 groups' graphs into one batch, Linears use `matrixmultiply`'s sgemm, and the entities update reads its saved learner rows instead of replaying them, so both arms run serial updates (preparation workers 1) and the entities gradient uses every core.
+
+## Follow-up review through `2cc350372`
+
+The three original fixes are present in the reviewed source. A fresh shell check confirmed that an entities-arm failure propagates from `run_arms`. The Rust regression and smoke results above are the implementer's runs.
+
+### Open · High · Resumed evaluation can publish a partial panel
+
+The evaluator treats an existing seat directory as complete and scores whatever episode files it contains. A deadline during collection can leave a partial directory. In a temporary-directory check using the real evaluator with checkpoint lookup stubbed, two existing seat directories containing one episode in total produced a successful report of one game and a 100% win rate. Validate the exact expected panel IDs for each seat before aggregation, recover incomplete collections, and publish the summary atomically. Regression check: interrupt one seat and verify a resumed run either completes all 1,944 unique cases or exits without publishing a result. [Evaluation loop](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/python/tools/entities_compare_v1.py#L104-L124)
+
+### Open · High · The pod deadline can expire without stopping work
+
+The build and source initialization run outside the deadline wrapper. At the exact deadline, `left` also returns `0s`, which disables GNU timeout. With the clock fixed at the deadline, a short sleep completed successfully under the launcher's timeout expression. Apply one positive-duration deadline around the whole workflow, including setup, and reject a depleted budget before spawning work. Test expiry during setup and launch at exactly zero seconds. [Deadline and launch sequence](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/scripts/experiments/entities_compare_v1.sh#L44-L70)
+
+### Open · Medium · Existing block configs can prevent an entities run from resuming
+
+The comparison previously wrote the collection worker count into `preparation_workers`. It now writes 1 only for new configs. An unfinished entities block created with multiple workers keeps its old config on retry, while the new updater explicitly rejects prepared updates. Detect this before collection and offer a supported restart from the last completed block with a fresh config and output directory. Test with an unfinished pre-change block configured for two preparation workers. [Config reuse](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/python/tools/entities_compare_v1.py#L73-L84) · [Update validation](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/mtg-kernel/src/expanded_deck_training_v1/e_learner_v1.rs#L429-L436)
