@@ -241,6 +241,11 @@ impl EntityGraphV1 {
 type Id = usize;
 
 enum Op {
+    /// A constant (no gradient): cached leaf keys and values.
+    Const,
+    /// Rows of a training batch's leaf keys (`half` 0) or values (1); their
+    /// gradient goes to the batch ([`LeafBatch`]).
+    LeafRows { rows: Vec<usize>, half: usize },
     /// Rows of a parameter table: `[rows.len(), width]`.
     Gather { table: usize, width: usize, rows: Vec<usize> },
     /// One parameter vector: `[1, width]`.
@@ -290,6 +295,10 @@ impl<'m> Tape<'m> {
             val.extend_from_slice(&self.w[table + r * width..table + (r + 1) * width]);
         }
         self.push(Op::Gather { table, width, rows }, val, width)
+    }
+
+    fn constant(&mut self, val: Vec<f32>, width: usize) -> Id {
+        self.push(Op::Const, val, width)
     }
 
     fn param(&mut self, off: usize, width: usize) -> Id {
@@ -423,8 +432,9 @@ impl<'m> Tape<'m> {
         self.push(Op::Attend { q, k, v, keys, probs }, out, d)
     }
 
-    /// Back-propagates `seed` (gradients of the given outputs) into `grad`.
-    fn backward(&self, seed: Vec<(Id, Vec<f32>)>, grad: &mut [f32]) {
+    /// Back-propagates `seed` (gradients of the given outputs) into `grad`,
+    /// and leaf-row gradients into `leaf_grad` (`[k, v]` rows).
+    fn backward(&self, seed: Vec<(Id, Vec<f32>)>, grad: &mut [f32], leaf_grad: &mut [f32]) {
         let mut g: Vec<Option<Vec<f32>>> = (0..self.vals.len()).map(|_| None).collect();
         for (id, s) in seed {
             acc(&mut g, id, &s, self.vals[id].len());
@@ -433,6 +443,15 @@ impl<'m> Tape<'m> {
             let Some(dy) = g[id].take() else { continue };
             let width = self.width[id];
             match &self.ops[id] {
+                Op::Const => {}
+                Op::LeafRows { rows, half } => {
+                    for (k, &r) in rows.iter().enumerate() {
+                        let at = (2 * r + half) * width;
+                        for (g, d) in leaf_grad[at..at + width].iter_mut().zip(&dy[k * width..(k + 1) * width]) {
+                            *g += d;
+                        }
+                    }
+                }
                 Op::Gather { table, width, rows } => {
                     for (k, &r) in rows.iter().enumerate() {
                         for c in 0..*width {
@@ -460,9 +479,11 @@ impl<'m> Tape<'m> {
                             grad[l.b + o] += d;
                             let wr = &self.w[l.w + o * l.i..l.w + (o + 1) * l.i];
                             let gr = &mut grad[l.w + o * l.i..l.w + (o + 1) * l.i];
-                            for c in 0..l.i {
-                                dxr[c] += d * wr[c];
-                                gr[c] += d * xr[c];
+                            for (dxc, wc) in dxr.iter_mut().zip(wr) {
+                                *dxc += d * wc;
+                            }
+                            for (gc, xc) in gr.iter_mut().zip(xr) {
+                                *gc += d * xc;
                             }
                         }
                     }
@@ -660,10 +681,44 @@ impl RngV1 {
     }
 }
 
+/// A network: its layout and parameters. `id` names one set of parameter
+/// values for the leaf key/value cache: a clone shares it (same values), and
+/// anything that changes `values` must take a fresh one ([`next_id`]).
 #[derive(Clone, Debug)]
 pub struct EntitiesNetV1 {
     pub layout: LayoutV1,
     pub values: Vec<f32>,
+    id: u64,
+}
+
+/// The leaf key/value rows of one batch of training forwards: each distinct
+/// leaf token computed once, its gradients summed, then one backward
+/// ([`EntitiesNetV1::leaf_backward`]). The weights are fixed within a batch.
+#[derive(Default)]
+struct LeafBatch {
+    index: HashMap<LeafKey, usize>,
+    keys: Vec<LeafKey>,
+    /// `[k, v]` per key.
+    kv: Vec<f32>,
+    grad: Vec<f32>,
+}
+
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cache key of one leaf token's keys and values: (local block, leaf row,
+/// value bits, edge label).
+type LeafKey = (u16, u32, u32, u16);
+/// Entries kept per thread and network before the cache starts over.
+const LEAF_CACHE_CAPACITY: usize = 1 << 18;
+
+thread_local! {
+    /// Per thread, per network id: cached `[k, v]` rows of leaf tokens. Holds
+    /// the last four networks a thread scored with.
+    static LEAF_KV: std::cell::RefCell<Vec<(u64, HashMap<LeafKey, Box<[f32]>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One forward's outputs.
@@ -724,7 +779,7 @@ impl EntitiesNetV1 {
         for l in [layout.policy.0, layout.policy.1, layout.value.0, layout.value.1] {
             default(&mut w, l, &mut rng);
         }
-        Self { layout, values: w }
+        Self { layout, values: w, id: next_id() }
     }
 
     pub fn from_values(config: ConfigV1, values: Vec<f32>) -> Result<Self, String> {
@@ -732,7 +787,7 @@ impl EntitiesNetV1 {
         if values.len() != layout.len {
             return Err(format!("entities net expects {} parameters, got {}", layout.len, values.len()));
         }
-        Ok(Self { layout, values })
+        Ok(Self { layout, values, id: next_id() })
     }
 
     pub fn config(&self) -> ConfigV1 {
@@ -741,14 +796,23 @@ impl EntitiesNetV1 {
 
     /// Scores one decision (inference: no dropout).
     pub fn score(&self, graph: &EntityGraphV1) -> Result<OutputV1, String> {
-        let f = self.forward(graph, None)?;
+        let f = self.forward(graph, None, None)?;
         Ok(OutputV1 { logits: f.tape.vals[f.logits].clone(), value: f.value })
     }
 
     /// One pre-norm transformer layer whose queries are `nodes` and whose
-    /// keys are `keys[i]` rows of `[nodes, tokens]` (`LocalLayer` /
+    /// keys are `keys[i]` rows of `[nodes, tokens, cached]` (`LocalLayer` /
     /// `TransformerEncoderLayer`): attention, then the FFN, with residuals.
-    fn block(&self, t: &mut Tape<'_>, b: &BlockIdx, nodes: Id, tokens: Option<Id>, keys: Vec<Vec<usize>>) -> Id {
+    /// `cached` are precomputed key and value rows (leaf tokens).
+    fn block(
+        &self,
+        t: &mut Tape<'_>,
+        b: &BlockIdx,
+        nodes: Id,
+        tokens: Option<Id>,
+        cached: Option<(Id, Id)>,
+        keys: Vec<Vec<usize>>,
+    ) -> Id {
         let xn = t.norm(nodes, b.norm1);
         let q = t.linear(xn, b.q);
         let kv_in = match tokens {
@@ -758,8 +822,12 @@ impl EntitiesNetV1 {
             }
             None => xn,
         };
-        let k = t.linear(kv_in, b.k);
-        let v = t.linear(kv_in, b.v);
+        let mut k = t.linear(kv_in, b.k);
+        let mut v = t.linear(kv_in, b.v);
+        if let Some((ck, cv)) = cached {
+            k = t.concat(vec![k, ck]);
+            v = t.concat(vec![v, cv]);
+        }
         let a = t.attend(q, k, v, keys);
         let o = t.linear(a, b.out);
         let x = t.add(nodes, o);
@@ -770,7 +838,118 @@ impl EntitiesNetV1 {
         t.add(x, f2)
     }
 
-    fn forward<'m>(&'m self, g: &EntityGraphV1, mut dropout: Option<&mut RngV1>) -> Result<Forward<'m>, String> {
+    /// The key and value rows of `leaves` (leaf node, edge label, owner) in
+    /// local block `id`, as constants: from this thread's cache, computing
+    /// the misses with the same ops (and so the same bits) as the uncached
+    /// path: `LN1(type(LEAF) + row + value * value_vector + label)`, then K, V.
+    /// In training (`batch`), the rows are the batch's and carry gradients.
+    fn leaf_kv(
+        &self,
+        t: &mut Tape<'_>,
+        id: u16,
+        b: &BlockIdx,
+        g: &EntityGraphV1,
+        leaves: &[(usize, usize, usize)],
+        batch: Option<&mut LeafBatch>,
+    ) -> (Id, Id) {
+        let d = self.layout.config.d_model;
+        let key = |&(c, l, _): &(usize, usize, usize)| (id, g.leaf_row[c], g.leaf_value[c].to_bits(), l as u16);
+        if let Some(batch) = batch {
+            let mut missing: Vec<LeafKey> = leaves.iter().map(key).filter(|x| !batch.index.contains_key(x)).collect();
+            missing.sort_unstable();
+            missing.dedup();
+            if !missing.is_empty() {
+                let (m, mk, mv) = self.leaf_tape(b, &missing);
+                for (j, x) in missing.iter().enumerate() {
+                    batch.index.insert(*x, batch.keys.len());
+                    batch.keys.push(*x);
+                    batch.kv.extend_from_slice(&m.vals[mk][j * d..(j + 1) * d]);
+                    batch.kv.extend_from_slice(&m.vals[mv][j * d..(j + 1) * d]);
+                }
+                batch.grad.resize(batch.kv.len(), 0.0);
+            }
+            let rows: Vec<usize> = leaves.iter().map(|l| batch.index[&key(l)]).collect();
+            let half = |h: usize| rows.iter().flat_map(|&r| batch.kv[(2 * r + h) * d..(2 * r + h + 1) * d].iter().copied()).collect();
+            let (k, v) = (half(0), half(1));
+            let k = t.push(Op::LeafRows { rows: rows.clone(), half: 0 }, k, d);
+            let v = t.push(Op::LeafRows { rows, half: 1 }, v, d);
+            return (k, v);
+        }
+        let (mut k, mut v) = (Vec::with_capacity(leaves.len() * d), Vec::with_capacity(leaves.len() * d));
+        LEAF_KV.with(|cell| {
+            let mut all = cell.borrow_mut();
+            if !all.iter().any(|(m, _)| *m == self.id) {
+                if all.len() >= 4 {
+                    all.remove(0);
+                }
+                all.push((self.id, HashMap::new()));
+            }
+            let map = &mut all.iter_mut().find(|(m, _)| *m == self.id).unwrap().1;
+            let mut missing: Vec<LeafKey> = leaves.iter().map(key).filter(|x| !map.contains_key(x)).collect();
+            missing.sort_unstable();
+            missing.dedup();
+            if !missing.is_empty() {
+                if map.len() + missing.len() > LEAF_CACHE_CAPACITY {
+                    map.clear();
+                }
+                let (m, mk, mv) = self.leaf_tape(b, &missing);
+                for (j, x) in missing.iter().enumerate() {
+                    let mut row = m.vals[mk][j * d..(j + 1) * d].to_vec();
+                    row.extend_from_slice(&m.vals[mv][j * d..(j + 1) * d]);
+                    map.insert(*x, row.into_boxed_slice());
+                }
+            }
+            for leaf in leaves {
+                let row = &map[&key(leaf)];
+                k.extend_from_slice(&row[..d]);
+                v.extend_from_slice(&row[d..]);
+            }
+        });
+        (t.constant(k, d), t.constant(v, d))
+    }
+
+    /// The leaf tokens `keys` (all of block `b`) through `LN1`, K and V.
+    fn leaf_tape(&self, b: &BlockIdx, keys: &[LeafKey]) -> (Tape<'_>, Id, Id) {
+        let (lay, d) = (&self.layout, self.layout.config.d_model);
+        let mut m = Tape::new(&self.values, lay.config.heads);
+        let ty = m.gather(lay.node_type, d, vec![LEAF as usize; keys.len()]);
+        let rows = m.gather(lay.leaf, d, keys.iter().map(|x| x.1 as usize).collect());
+        let rows = m.add_scaled(rows, lay.value_vector, keys.iter().map(|x| f32::from_bits(x.2)).collect());
+        let x = m.add(ty, rows);
+        let lbl = m.gather(lay.edge, d, keys.iter().map(|x| x.3 as usize).collect());
+        let tok = m.add(x, lbl);
+        let tn = m.norm(tok, b.norm1);
+        let (k, v) = (m.linear(tn, b.k), m.linear(tn, b.v));
+        (m, k, v)
+    }
+
+    /// Back-propagates a batch's summed leaf-row gradients into `grad`, one
+    /// leaf tape per local block.
+    fn leaf_backward(&self, batch: &LeafBatch, grad: &mut [f32]) {
+        let d = self.layout.config.d_model;
+        let mut by_block: HashMap<u16, Vec<usize>> = HashMap::new();
+        for (r, key) in batch.keys.iter().enumerate() {
+            by_block.entry(key.0).or_default().push(r);
+        }
+        for (id, rows) in by_block {
+            let id = id as usize;
+            let b = &self.layout.local[id / LOCAL_TYPES.len()][id % LOCAL_TYPES.len()];
+            let keys: Vec<LeafKey> = rows.iter().map(|&r| batch.keys[r]).collect();
+            let (m, k, v) = self.leaf_tape(b, &keys);
+            let half = |h: usize| rows.iter().flat_map(|&r| batch.grad[(2 * r + h) * d..(2 * r + h + 1) * d].iter().copied()).collect();
+            m.backward(vec![(k, half(0)), (v, half(1))], grad, &mut []);
+        }
+    }
+
+    /// A forward pass. Inference (`dropout` None) reads leaf tokens from
+    /// the thread's cache; training with a `batch` reads them from it; with
+    /// neither cache the leaf tokens run through the tape (the reference).
+    fn forward<'m>(
+        &'m self,
+        g: &EntityGraphV1,
+        mut dropout: Option<&mut RngV1>,
+        mut batch: Option<&mut LeafBatch>,
+    ) -> Result<Forward<'m>, String> {
         let config = self.layout.config;
         g.validate(&config)?;
         let lay = &self.layout;
@@ -791,11 +970,20 @@ impl EntitiesNetV1 {
             })
             .collect();
 
-        // Initial embeddings: type, plus a leaf's row and scaled value.
-        let types = t.gather(lay.node_type, d, g.node_type.iter().map(|&x| x as usize).collect());
+        // Initial embeddings: type, plus a leaf's row and scaled value. With
+        // the cache (inference), leaf tokens come from it instead.
+        // `h` holds a row per node, or, with the cache, per internal node:
+        // `row[i]` is node `i`'s row.
+        let cache = dropout.is_none() || batch.is_some();
+        let held: Vec<usize> = (0..n).filter(|&i| !cache || g.node_type[i] != LEAF).collect();
+        let mut row = vec![usize::MAX; n];
+        for (r, &i) in held.iter().enumerate() {
+            row[i] = r;
+        }
+        let types = t.gather(lay.node_type, d, held.iter().map(|&i| g.node_type[i] as usize).collect());
         let leaves: Vec<usize> = (0..n).filter(|&i| visible[i]).collect();
         let mut h = types;
-        if !leaves.is_empty() {
+        if !leaves.is_empty() && !cache {
             let rows = t.gather(lay.leaf, d, leaves.iter().map(|&i| g.leaf_row[i] as usize).collect());
             let rows = t.add_scaled(rows, lay.value_vector, leaves.iter().map(|&i| g.leaf_value[i]).collect());
             let typed = t.select(h, leaves.clone());
@@ -813,53 +1001,60 @@ impl EntitiesNetV1 {
                 continue;
             }
             let pos: HashMap<usize, usize> = nodes.iter().enumerate().map(|(k, &i)| (i, k)).collect();
-            let (mut src, mut label, mut owner) = (Vec::new(), Vec::new(), Vec::new());
+            // Tokens: (source node, edge label, owning position), internal
+            // parents first, then leaves; keys index `[nodes, parents, leaves]`.
+            let (mut parents, mut leaf_tokens) = (Vec::new(), Vec::new());
             for &(c, p, l) in &g.edges {
                 let (c, p) = (c as usize, p as usize);
                 if g.node_type[c] == LEAF {
-                    if visible[c] {
-                        if let Some(&k) = pos.get(&p) {
-                            src.push(c);
-                            label.push(l as usize);
-                            owner.push(k);
-                        }
+                    if let (true, Some(&k)) = (visible[c], pos.get(&p)) {
+                        leaf_tokens.push((c, l as usize, k));
                     }
                 } else if let Some(&k) = pos.get(&c) {
-                    src.push(p);
-                    label.push(l as usize);
-                    owner.push(k);
+                    parents.push((p, l as usize, k));
                 }
             }
             let mut keys: Vec<Vec<usize>> = (0..nodes.len()).map(|k| vec![k]).collect();
-            for (j, &k) in owner.iter().enumerate() {
+            for (j, &(_, _, k)) in parents.iter().chain(&leaf_tokens).enumerate() {
                 keys[k].push(nodes.len() + j);
             }
-            stages.push(Some((nodes, src, label, keys)));
+            stages.push(Some((nodes, parents, leaf_tokens, keys)));
         }
+        let tokens_of = |t: &mut Tape<'_>, h: Id, list: &[(usize, usize, usize)]| {
+            let tok = t.select(h, list.iter().map(|x| row[x.0]).collect());
+            let lbl = t.gather(lay.edge, d, list.iter().map(|x| x.1).collect());
+            t.add(tok, lbl)
+        };
         for pass in 0..config.passes {
             for (s, stage) in stages.iter().enumerate() {
-                let Some((nodes, src, label, keys)) = stage else { continue };
-                let x = t.select(h, nodes.clone());
-                let tokens = if src.is_empty() {
-                    None
+                let Some((nodes, parents, leaf_tokens, keys)) = stage else { continue };
+                let block = &lay.local[pass][s];
+                let rows: Vec<usize> = nodes.iter().map(|&i| row[i]).collect();
+                let x = t.select(h, rows.clone());
+                let parent_tokens = (!parents.is_empty()).then(|| tokens_of(&mut t, h, parents));
+                let (tokens, cached) = if leaf_tokens.is_empty() {
+                    (parent_tokens, None)
+                } else if cache {
+                    let id = (pass * LOCAL_TYPES.len() + s) as u16;
+                    let (k, v) = self.leaf_kv(&mut t, id, block, g, leaf_tokens, batch.as_deref_mut());
+                    (parent_tokens, Some((k, v)))
                 } else {
-                    let tok = t.select(h, src.clone());
-                    let lbl = t.gather(lay.edge, d, label.clone());
-                    Some(t.add(tok, lbl))
+                    let leaf = tokens_of(&mut t, h, leaf_tokens);
+                    (Some(parent_tokens.map_or(leaf, |p| t.concat(vec![p, leaf]))), None)
                 };
-                let out = self.block(&mut t, &lay.local[pass][s], x, tokens, keys.clone());
-                h = t.replace(h, out, nodes.clone());
+                let out = self.block(&mut t, block, x, tokens, cached, keys.clone());
+                h = t.replace(h, out, rows);
             }
         }
 
         // Global layers over [CLS, internal nodes].
         let internal: Vec<usize> = (0..n).filter(|&i| g.node_type[i] != LEAF).collect();
         let cls = t.param(lay.cls, d);
-        let body = t.select(h, internal.clone());
+        let body = t.select(h, internal.iter().map(|&i| row[i]).collect());
         let mut x = t.concat(vec![cls, body]);
         let all: Vec<usize> = (0..=internal.len()).collect();
         for b in &lay.global {
-            x = self.block(&mut t, b, x, None, vec![all.clone(); internal.len() + 1]);
+            x = self.block(&mut t, b, x, None, None, vec![all.clone(); internal.len() + 1]);
         }
         let z = t.norm(x, lay.final_norm);
         let slot: HashMap<usize, usize> = internal.iter().enumerate().map(|(k, &i)| (i, k + 1)).collect();
@@ -892,10 +1087,10 @@ impl EntitiesNetV1 {
 
     /// Back-propagates `dlogits` and `dvalue` (gradients of a loss with
     /// respect to this decision's outputs) into `grad`.
-    fn backward(f: &Forward<'_>, dlogits: &[f32], dvalue: f32, grad: &mut [f32]) {
+    fn backward(f: &Forward<'_>, dlogits: &[f32], dvalue: f32, grad: &mut [f32], leaf_grad: &mut [f32]) {
         let dpre = dvalue * (1.0 - f.value * f.value);
         let dscore = vec![dpre * f.sign[0], dpre * f.sign[1]];
-        f.tape.backward(vec![(f.logits, dlogits.to_vec()), (f.score, dscore)], grad);
+        f.tape.backward(vec![(f.logits, dlogits.to_vec()), (f.score, dscore)], grad, leaf_grad);
     }
 }
 
@@ -951,6 +1146,7 @@ impl EntitiesNetV1 {
             return Err("entities update has no groups".into());
         }
         let count = batch as f32;
+        let mut leaves = LeafBatch::default();
         let (mut policy_sum, mut value_sum) = (0.0f32, 0.0f32);
         for (gi, group) in groups.iter().enumerate() {
             if group.substeps.is_empty() || !group.advantage.is_finite() || !group.value_target.is_finite() {
@@ -958,7 +1154,7 @@ impl EntitiesNetV1 {
             }
             let d_joint = -group.advantage / count;
             for (si, sub) in group.substeps.iter().enumerate() {
-                let f = self.forward(sub.graph, Some(&mut *rng))?;
+                let f = self.forward(sub.graph, Some(&mut *rng), Some(&mut leaves))?;
                 let logits = &f.tape.vals[f.logits];
                 if sub.selected >= logits.len() {
                     return Err(format!("entities group {gi} substep {si}: selected out of range"));
@@ -978,9 +1174,10 @@ impl EntitiesNetV1 {
                 } else {
                     0.0
                 };
-                Self::backward(&f, &dlogits, dvalue, grad);
+                Self::backward(&f, &dlogits, dvalue, grad, &mut leaves.grad);
             }
         }
+        self.leaf_backward(&leaves, grad);
         let (policy_term, value_term) = (policy_sum / count, value_sum / count);
         Ok(LossV1 {
             group_count: batch,
@@ -1007,6 +1204,7 @@ impl TrainStateV1 {
     }
 
     pub fn adam_step(&mut self, grad: &[f32], learning_rate: f32) {
+        self.model.id = next_id();
         let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
         self.step += 1;
         let c1 = 1.0 - b1.powi(self.step as i32);
@@ -1124,6 +1322,23 @@ mod tests {
         let (a, b) = (net.score(&g).unwrap(), net.score(&swapped).unwrap());
         assert_eq!(a.logits.len(), 3);
         assert!(a.value.abs() < 1.0 && (a.value - b.value).abs() > 0.0);
+    }
+
+    #[test]
+    fn cached_leaves_give_the_uncached_bits() {
+        let net = EntitiesNetV1::init(tiny(), 13);
+        let g = graph();
+        let uncached = net.forward(&g, Some(&mut RngV1::new(1)), None).unwrap();
+        let reference: Vec<u32> = uncached.tape.vals[uncached.logits].iter().map(|x| x.to_bits()).collect();
+        for _ in 0..2 {
+            let cached = net.score(&g).unwrap();
+            assert_eq!(cached.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), reference);
+            assert_eq!(cached.value.to_bits(), uncached.value.to_bits());
+        }
+        let mut stepped = TrainStateV1::fresh(net);
+        stepped.adam_step(&vec![1e-3; stepped.model.values.len()], 1e-2);
+        let after = stepped.model.forward(&g, Some(&mut RngV1::new(1)), None).unwrap();
+        assert_eq!(stepped.model.score(&g).unwrap().value.to_bits(), after.value.to_bits());
     }
 
     #[test]
