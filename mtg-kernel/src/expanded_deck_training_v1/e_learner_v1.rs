@@ -267,7 +267,13 @@ pub(super) fn load_e_v1(
         policy.training_math_v1().is_platform_libm(),
         "an entities learner runs under the platform libm only",
     )?;
-    policy.install_entities_model_v1(Arc::new(state.model.clone()))?;
+    let mut model = state.model.clone();
+    #[cfg(unix)]
+    if crate::entities_remote_v1::server_v1().is_some() {
+        crate::entities_remote_v1::load_v1(&state_sha256, &encode_e_state_v1(&state))?;
+        model.remote_state = Some(state_sha256.clone());
+    }
+    policy.install_entities_model_v1(Arc::new(model))?;
     Ok(LoadedEV1 { policy, state, state_sha256, checkpoint })
 }
 
@@ -475,40 +481,50 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         groups.len()
     );
 
-    // The loss gradient, groups split across the workers, then one Adam step.
-    // The loss is a sum over groups (each term already divided by G), so the
-    // chunks' gradients add.
+    // The loss gradient and one Adam step: on the GPU server when one is
+    // configured, else here with the groups split across the workers (the
+    // loss is a sum over groups, each term already divided by G).
     let learner_started = std::time::Instant::now();
-    let model = &state.model;
     let count = groups.len();
-    let chunk = count.div_ceil(workers.max(1));
-    let parts: Vec<Result<(Vec<f32>, f32, f32), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = groups
-            .chunks(chunk)
-            .enumerate()
-            .map(|(k, part)| {
-                let seed = state.step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                scope.spawn(move || {
-                    let mut grad = vec![0.0f32; model.values.len()];
-                    let loss = model.gae_loss_gradient_scaled(part, k * chunk, count, value_coefficient, seed, &mut grad)?;
-                    Ok((grad, loss.policy_term, loss.value_term))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("entities worker panicked".into()))).collect()
-    });
-    let mut grad = vec![0.0f32; model.values.len()];
-    let (mut policy_term, mut value_term) = (0.0f32, 0.0f32);
-    for part in parts {
-        let (g, p, v) = part?;
-        grad.iter_mut().zip(&g).for_each(|(a, b)| *a += b);
-        policy_term += p;
-        value_term += v;
-    }
-    ensure(grad.iter().all(|g| g.is_finite()), "entities gradient is not finite")?;
     let substeps: usize = groups.iter().map(|g| g.substeps.len()).sum();
+    let seed = state.step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    #[cfg(unix)]
+    let remote = crate::entities_remote_v1::server_v1().is_some();
+    #[cfg(not(unix))]
+    let remote = false;
+    let (policy_term, value_term) = if remote {
+        remote_step_v1(&mut state, &before, &groups, learning_rate, value_coefficient, seed, &output_directory)?
+    } else {
+        let model = &state.model;
+        let chunk = count.div_ceil(workers.max(1));
+        let parts: Vec<Result<(Vec<f32>, f32, f32), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .chunks(chunk)
+                .enumerate()
+                .map(|(k, part)| {
+                    scope.spawn(move || {
+                        let mut grad = vec![0.0f32; model.values.len()];
+                        let loss =
+                            model.gae_loss_gradient_scaled(part, k * chunk, count, value_coefficient, seed, &mut grad)?;
+                        Ok((grad, loss.policy_term, loss.value_term))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("entities worker panicked".into()))).collect()
+        });
+        let mut grad = vec![0.0f32; model.values.len()];
+        let (mut policy_term, mut value_term) = (0.0f32, 0.0f32);
+        for part in parts {
+            let (g, p, v) = part?;
+            grad.iter_mut().zip(&g).for_each(|(a, b)| *a += b);
+            policy_term += p;
+            value_term += v;
+        }
+        ensure(grad.iter().all(|g| g.is_finite()), "entities gradient is not finite")?;
+        state.adam_step(&grad, learning_rate);
+        (policy_term, value_term)
+    };
     drop(groups);
-    state.adam_step(&grad, learning_rate);
     let learner_update_seconds = learner_started.elapsed().as_secs_f64();
     let after = e_state_sha256_v1(&state);
 
@@ -567,6 +583,62 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     result["update_elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
     publish_json(&output_directory, "update.json", &result)?;
     Ok(result)
+}
+
+/// One Adam step on the GPU server from the held state `before`: the
+/// server writes the next container beside `output_directory`, which then
+/// becomes `state`. Returns the (policy, value) terms.
+#[cfg(unix)]
+fn remote_step_v1(
+    state: &mut TrainStateV1,
+    before: &str,
+    groups: &[GroupV1<'_>],
+    learning_rate: f32,
+    value_coefficient: f32,
+    seed: u64,
+    output_directory: &std::path::Path,
+) -> Result<(f32, f32), String> {
+    use crate::entities_remote_v1::{load_v1, train_v1, TrainRowV1};
+    load_v1(before, &encode_e_state_v1(state))?;
+    let rows: Vec<TrainRowV1<'_>> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(gi, group)| {
+            group.substeps.iter().enumerate().map(move |(si, sub)| TrainRowV1 {
+                graph: sub.graph,
+                group: gi,
+                first: si == 0,
+                selected: sub.selected,
+                advantage: group.advantage,
+                value_target: group.value_target,
+            })
+        })
+        .collect();
+    let next = output_directory.with_extension("entities-next.bin");
+    let reply = train_v1(before, &rows, groups.len(), learning_rate, value_coefficient, seed, &next)?;
+    let raw = fs::read(&next).map_err(err)?;
+    fs::remove_file(&next).map_err(err)?;
+    let decoded = decode_e_state_v1(&raw)?;
+    ensure(
+        reply["state"] == e_state_sha256_v1(&decoded) && decoded.step == state.step + 1,
+        "the entities server's next state is not its reply's",
+    )?;
+    *state = decoded;
+    let term = |name: &str| reply[name].as_f64().map(|v| v as f32).ok_or("entities server: missing loss term");
+    Ok((term("policy_term")?, term("value_term")?))
+}
+
+#[cfg(not(unix))]
+fn remote_step_v1(
+    _: &mut TrainStateV1,
+    _: &str,
+    _: &[GroupV1<'_>],
+    _: f32,
+    _: f32,
+    _: u64,
+    _: &std::path::Path,
+) -> Result<(f32, f32), String> {
+    Err("the entities GPU server needs a Unix socket".into())
 }
 
 /// The comparison's two fresh starting sources under `root`: a synthetic
@@ -655,6 +727,37 @@ pub fn smoke_v1(root: &std::path::Path, rounds: u64) -> Result<Vec<Value>, Strin
         receipts.push(updated);
     }
     Ok(receipts)
+}
+
+/// The parity fixture of the PyTorch model (`python/tools/entities_gpu_v1`):
+/// the first `rows` learner decisions of `trajectory` as entities graphs, the
+/// P2-1 net at init `seed`, and its outputs on each. Writes `OUT/values.bin`
+/// (parameters, f32le) and `OUT/parity.json`.
+pub fn parity_dump_v1(trajectory: &std::path::Path, out: &std::path::Path, rows: usize, seed: u64) -> Result<(), String> {
+    let bytes = fs::read(trajectory).map_err(err)?;
+    let pin = PinnedFileV1 { path: trajectory.to_path_buf(), sha256: super::sha(&bytes) };
+    let episodes = read_trajectory_batch_bounded_v1(&[pin], 1, super::MAX_BATCH_BYTES)?;
+    let episode = &episodes[0];
+    let model = EntitiesNetV1::init(crate::entities_graph_v1::p2_config_v1(), seed);
+    let mut graphs = Vec::new();
+    let mut outputs = Vec::new();
+    for row in episode.decisions.iter().filter(|row| row.actor == episode.episode.learner_seat).take(rows) {
+        let graph = graph_of_tensor_v1(&row.tensor.tensor())?;
+        let scored = model.score(&graph)?;
+        graphs.push(json!({"node_type": graph.node_type, "leaf_row": graph.leaf_row, "leaf_value": graph.leaf_value,
+            "edges": graph.edges.iter().map(|&(c, p, l)| [c, p, u32::from(l)]).collect::<Vec<_>>(),
+            "candidates": graph.candidates}));
+        outputs.push(json!({"logits": scored.logits, "value": scored.value}));
+    }
+    let c = model.config();
+    fs::create_dir_all(out).map_err(err)?;
+    fs::write(out.join("values.bin"), model.values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+        .map_err(err)?;
+    let fixture = json!({"config": {"d_model": c.d_model, "heads": c.heads, "ffn": c.ffn, "passes": c.passes,
+        "global_layers": c.global_layers, "head_hidden": c.head_hidden, "leaf_vocab": c.leaf_vocab,
+        "edge_vocab": c.edge_vocab, "decision_row": c.decision_row, "embed_std": c.embed_std,
+        "leaf_dropout": c.leaf_dropout}, "graphs": graphs, "outputs": outputs});
+    fs::write(out.join("parity.json"), serde_json::to_vec(&fixture).map_err(err)?).map_err(err)
 }
 
 #[cfg(test)]

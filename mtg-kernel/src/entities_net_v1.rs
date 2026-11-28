@@ -683,6 +683,9 @@ pub struct EntitiesNetV1 {
     pub layout: LayoutV1,
     pub values: Vec<f32>,
     id: u64,
+    /// The GPU server's name for these parameters (`entities_remote_v1`):
+    /// when set, `score` asks the server, which holds this state.
+    pub remote_state: Option<String>,
 }
 
 /// The leaf key/value rows of one batch of training forwards: each distinct
@@ -794,7 +797,7 @@ impl EntitiesNetV1 {
         for l in [layout.policy.0, layout.policy.1, layout.value.0, layout.value.1] {
             default(&mut w, l, &mut rng);
         }
-        Self { layout, values: w, id: next_id() }
+        Self { layout, values: w, id: next_id(), remote_state: None }
     }
 
     pub fn from_values(config: ConfigV1, values: Vec<f32>) -> Result<Self, String> {
@@ -802,15 +805,21 @@ impl EntitiesNetV1 {
         if values.len() != layout.len {
             return Err(format!("entities net expects {} parameters, got {}", layout.len, values.len()));
         }
-        Ok(Self { layout, values, id: next_id() })
+        Ok(Self { layout, values, id: next_id(), remote_state: None })
     }
 
     pub fn config(&self) -> ConfigV1 {
         self.layout.config
     }
 
-    /// Scores one decision (inference: no dropout).
+    /// Scores one decision (inference: no dropout): on the GPU server when
+    /// it holds these parameters, else here.
     pub fn score(&self, graph: &EntityGraphV1) -> Result<OutputV1, String> {
+        #[cfg(unix)]
+        if let Some(state) = &self.remote_state {
+            let (logits, value) = crate::entities_remote_v1::score_v1(state, graph)?;
+            return Ok(OutputV1 { logits, value });
+        }
         let f = self.forward(&[graph], None, None)?;
         Ok(OutputV1 { logits: f.tape.vals[f.logits].clone(), value: f.values[0] })
     }
@@ -1295,6 +1304,7 @@ impl TrainStateV1 {
 
     pub fn adam_step(&mut self, grad: &[f32], learning_rate: f32) {
         self.model.id = next_id();
+        self.model.remote_state = None;
         let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
         self.step += 1;
         let c1 = 1.0 - b1.powi(self.step as i32);

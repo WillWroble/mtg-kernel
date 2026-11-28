@@ -15,6 +15,9 @@
 #
 # ARMS (default "net8 entities") picks the arms this pod trains; a pod with
 # one arm gives it every CPU and skips the evaluation, which needs both.
+# ENTITIES_GPU=1 runs the entities net on the GPU server
+# (python/tools/entities_gpu_v1/server.py, log in ROOT/server.log), started
+# here under the same deadline.
 set -euo pipefail
 
 # shellcheck source=runpod_stop_v1.sh
@@ -95,6 +98,20 @@ workflow() {
         mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
     fi
 
+    if [ "${ENTITIES_GPU:-0}" = 1 ]; then
+        rm -f "$ROOT/entities.sock"
+        python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/entities.sock" > "$ROOT/server.log" 2>&1 &
+        local _
+        for _ in $(seq 120); do
+            [ -S "$ROOT/entities.sock" ] && break
+            sleep 1
+        done
+        if [ ! -S "$ROOT/entities.sock" ]; then
+            echo "the entities GPU server did not start; see $ROOT/server.log" >&2
+            return 1
+        fi
+        export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
+    fi
     run_arms python3 python/tools/entities_compare_v1.py run \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
         --binary target/release/native_expanded_training_run_v1

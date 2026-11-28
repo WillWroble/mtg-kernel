@@ -1,0 +1,281 @@
+"""The entities net on the GPU for the RT1 trainer: batched inference for
+every collection thread, and the update's GAE loss and Adam step.
+
+    python server.py --socket PATH [--device cuda] [--max-batch 256] [--wait-us 300]
+
+The Rust side (``e_learner_v1``, with ``MTG_ENTITIES_SERVER=PATH``) connects
+over a Unix socket. The train-state container (``MTGENT1``, written by Rust's
+``encode_e_state_v1``) stays the source of truth: the server loads one,
+scores with it, and writes the next one after an update, in the same format.
+
+Framing, both ways: a little-endian u32 header length, a JSON header, then
+the header's arrays back to back (``arrays``: [name, dtype, count] in order).
+Requests (``op``):
+  held   {state}: {held}, whether the server holds that state.
+  load   {state} + the container's bytes: holds that state.
+  score  {state} + one graph's arrays: {logits, value}.
+  train  {state, container_out, lr, value_coefficient, seed, groups, rows}
+         + the rows' graphs packed with offsets: trains one Adam step, writes
+         container_out, and returns {state, policy_term, value_term, loss}.
+Every request names the state it expects; a mismatch is an error.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import queue
+import socket
+import socketserver
+import struct
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from model import LEAF, Config, EntitiesNet, gae_loss, plan
+
+MAGIC = b"MTGENT1\0"
+CONFIG_FIELDS = ("d_model", "heads", "ffn", "passes", "global_layers", "head_hidden", "leaf_vocab",
+                 "edge_vocab", "decision_row")
+GRAPH_ARRAYS = (("node_type", "u1"), ("leaf_row", "<u4"), ("leaf_value", "<f4"), ("edges", "<u4"),
+                ("candidates", "<u4"))
+TRAIN_BATCH = 64  # graphs per training forward
+
+
+def read_container(raw: bytes):
+    if raw[:8] != MAGIC or struct.unpack_from("<I", raw, 8)[0] != 1:
+        raise ValueError("not an entities train-state container")
+    sizes = struct.unpack_from("<9Q", raw, 12)
+    embed_std, leaf_dropout = struct.unpack_from("<2f", raw, 84)
+    step = struct.unpack_from("<Q", raw, 92)[0]
+    config = Config(**dict(zip(CONFIG_FIELDS, sizes)), embed_std=embed_std, leaf_dropout=leaf_dropout)
+    floats = np.frombuffer(raw, "<f4", offset=100)
+    n = len(floats) // 3
+    if len(floats) != 3 * n:
+        raise ValueError("entities container length")
+    return config, step, floats[:n], floats[n:2 * n], floats[2 * n:]
+
+
+def write_container(config: Config, step: int, values, m, v) -> bytes:
+    head = MAGIC + struct.pack("<I", 1) + struct.pack("<9Q", *(getattr(config, f) for f in CONFIG_FIELDS))
+    head += struct.pack("<2f", config.embed_std, config.leaf_dropout) + struct.pack("<Q", step)
+    return head + b"".join(np.ascontiguousarray(x, "<f4").tobytes() for x in (values, m, v))
+
+
+def recv_exact(conn: socket.socket, n: int) -> bytes:
+    chunks, got = [], 0
+    while got < n:
+        chunk = conn.recv(min(n - got, 1 << 20))
+        if not chunk:
+            raise ConnectionError("peer closed")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def recv_message(conn: socket.socket):
+    header = json.loads(recv_exact(conn, struct.unpack("<I", recv_exact(conn, 4))[0]))
+    arrays = {}
+    for name, dtype, count in header.get("arrays", []):
+        size = np.dtype(dtype).itemsize * count
+        arrays[name] = np.frombuffer(recv_exact(conn, size), dtype)
+    return header, arrays
+
+
+def send_json(conn: socket.socket, value: dict) -> None:
+    body = json.dumps(value).encode()
+    conn.sendall(struct.pack("<I", len(body)) + body)
+
+
+def graph(arrays: dict, prefix: str = "") -> dict:
+    g = {name: arrays[prefix + name] for name, _ in GRAPH_ARRAYS}
+    g["edges"] = g["edges"].reshape(-1, 3)
+    return g
+
+
+class State:
+    """One train state: the network, its Adam moments and step."""
+
+    def __init__(self, raw: bytes, device: str):
+        config, self.step, values, m, v = read_container(raw)
+        self.net = EntitiesNet(config, torch.from_numpy(values.copy())).to(device)
+        self.opt = torch.optim.Adam([self.net.flat], betas=(0.9, 0.999), eps=1e-8)
+        if self.step:
+            self.opt.state[self.net.flat] = {"step": torch.tensor(float(self.step)),
+                                             "exp_avg": torch.from_numpy(m.copy()).to(device),
+                                             "exp_avg_sq": torch.from_numpy(v.copy()).to(device)}
+
+
+class Model:
+    """The held states, by container SHA-256: the last ``capacity`` used (a
+    learner and its opponents)."""
+
+    def __init__(self, device: str, capacity: int = 4):
+        self.device, self.capacity, self.lock = device, capacity, threading.Lock()
+        self.states: dict[str, State] = {}
+
+    def held(self, sha: str) -> bool:
+        return sha in self.states
+
+    def load(self, sha: str, raw: bytes) -> None:
+        with self.lock:
+            if sha in self.states:
+                return
+            if hashlib.sha256(raw).hexdigest() != sha:
+                raise ValueError("container does not have the named state")
+            self.put(sha, State(raw, self.device))
+
+    def put(self, sha: str, state: State) -> None:
+        self.states.pop(sha, None)
+        self.states[sha] = state
+        while len(self.states) > self.capacity:
+            self.states.pop(next(iter(self.states)))
+
+    def get(self, sha: str) -> State:
+        if sha not in self.states:
+            raise ValueError(f"server does not hold state {sha}")
+        state = self.states.pop(sha)
+        self.states[sha] = state  # most recently used last
+        return state
+
+
+class Batcher(threading.Thread):
+    """Scores pending requests together: waits up to ``wait`` seconds after
+    the first for more, at most ``max_batch`` per forward."""
+
+    def __init__(self, model: Model, max_batch: int, wait: float):
+        super().__init__(daemon=True)
+        self.model, self.max_batch, self.wait, self.pending = model, max_batch, wait, queue.Queue()
+
+    def run(self) -> None:
+        while True:
+            batch = [self.pending.get()]
+            deadline = time.perf_counter() + self.wait
+            while len(batch) < self.max_batch:
+                try:
+                    batch.append(self.pending.get(timeout=max(0.0, deadline - time.perf_counter())))
+                except queue.Empty:
+                    break
+            by_state: dict[str, list] = {}
+            for request in batch:
+                by_state.setdefault(request[0], []).append(request)
+            for sha, requests in by_state.items():
+                try:
+                    with self.model.lock, torch.no_grad():
+                        net = self.model.get(sha).net
+                        p = plan([g for _, g, _ in requests], net.c, self.model.device)
+                        logits, values = net(p)
+                        logits, values = logits.cpu().tolist(), values.cpu().tolist()
+                    for k, (_, _, reply) in enumerate(requests):
+                        lo, hi = p.ranges[k]
+                        reply.put({"logits": logits[lo:hi], "value": values[k]})
+                except Exception as error:  # noqa: BLE001 - every waiting client gets the error
+                    for _, _, reply in requests:
+                        reply.put({"error": str(error)})
+
+
+def dropout_masks(graphs: list[dict], rows: list[dict], config: Config, seed: int) -> list[np.ndarray]:
+    """Each row's leaf visibility: one stream per group (seed, group ordinal),
+    drawn in substep order; the deciding player's leaf is always visible."""
+    streams, masks = {}, []
+    for g, row in zip(graphs, rows):
+        rng = streams.setdefault(row["group"], np.random.default_rng([seed, row["group"]]))
+        leaf = g["node_type"] == LEAF
+        keep = rng.random(len(leaf)) >= config.leaf_dropout
+        masks.append(leaf & (keep | (g["leaf_row"] == config.decision_row)))
+    return masks
+
+
+def train(model: Model, header: dict, arrays: dict) -> dict:
+    with model.lock:
+        held = model.get(header["state"])
+        net, config, opt = held.net, held.net.c, held.opt
+        offsets = {name: arrays[name + "_offsets"].astype(np.int64) for name in ("nodes", "edges", "candidates")}
+        graphs = []
+        for k in range(len(offsets["nodes"]) - 1):
+            n0, n1 = offsets["nodes"][k:k + 2]
+            e0, e1 = offsets["edges"][k:k + 2]
+            c0, c1 = offsets["candidates"][k:k + 2]
+            graphs.append({"node_type": arrays["node_type"][n0:n1], "leaf_row": arrays["leaf_row"][n0:n1],
+                           "leaf_value": arrays["leaf_value"][n0:n1],
+                           "edges": arrays["edges"][3 * e0:3 * e1].reshape(-1, 3),
+                           "candidates": arrays["candidates"][c0:c1]})
+        rows, batch = header["rows"], header["groups"]
+        masks = dropout_masks(graphs, rows, config, header["seed"])
+        opt.zero_grad(set_to_none=True)
+        policy_term = value_term = 0.0
+        coefficient = header["value_coefficient"]
+        for lo in range(0, len(graphs), TRAIN_BATCH):
+            hi = min(lo + TRAIN_BATCH, len(graphs))
+            policy, value = gae_loss(net, plan(graphs[lo:hi], config, model.device, masks[lo:hi]), rows[lo:hi], batch)
+            (policy + coefficient * value).backward()
+            policy_term, value_term = policy_term + float(policy), value_term + float(value)
+        for group in opt.param_groups:
+            group["lr"] = header["lr"]
+        opt.step()
+        state = opt.state[net.flat]
+        held.step += 1
+        raw = write_container(config, held.step, net.flat.detach().cpu().numpy(),
+                              state["exp_avg"].cpu().numpy(), state["exp_avg_sq"].cpu().numpy())
+        out = Path(header["container_out"])
+        partial = out.with_name(out.name + ".partial")
+        partial.write_bytes(raw)
+        partial.replace(out)
+        # The trained state replaces the one it came from (now stale).
+        model.states.pop(header["state"])
+        sha = hashlib.sha256(raw).hexdigest()
+        model.put(sha, held)
+        return {"state": sha, "policy_term": policy_term, "value_term": value_term,
+                "loss": policy_term + coefficient * value_term}
+
+
+def serve(path: str, device: str, max_batch: int, wait: float) -> None:
+    model = Model(device)
+    batcher = Batcher(model, max_batch, wait)
+    batcher.start()
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            reply = queue.Queue(maxsize=1)
+            while True:
+                try:
+                    header, arrays = recv_message(self.request)
+                except ConnectionError:
+                    return
+                try:
+                    if header["op"] == "score":
+                        batcher.pending.put((header["state"], graph(arrays), reply))
+                        send_json(self.request, reply.get())
+                    elif header["op"] == "held":
+                        send_json(self.request, {"held": model.held(header["state"])})
+                    elif header["op"] == "load":
+                        model.load(header["state"], arrays["container"].tobytes())
+                        send_json(self.request, {"state": header["state"]})
+                    elif header["op"] == "train":
+                        send_json(self.request, train(model, header, arrays))
+                    else:
+                        send_json(self.request, {"error": f"unknown op {header['op']}"})
+                except Exception as error:  # noqa: BLE001 - reported to the client
+                    send_json(self.request, {"error": str(error)})
+
+    Path(path).unlink(missing_ok=True)
+    with socketserver.ThreadingUnixStreamServer(path, Handler) as server:
+        server.daemon_threads = True
+        server.serve_forever()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--max-batch", type=int, default=256)
+    parser.add_argument("--wait-us", type=int, default=300)
+    args = parser.parse_args()
+    serve(args.socket, args.device, args.max_batch, args.wait_us / 1e6)
+
+
+if __name__ == "__main__":
+    main()
