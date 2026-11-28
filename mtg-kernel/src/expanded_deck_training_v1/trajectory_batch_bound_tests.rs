@@ -82,6 +82,7 @@ fn fixture(tag: &str) -> (TempTestDir, ExpandedModelSourceV1, Vec<PinnedFileV1>)
         checkpoint: None,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     };
     let decks = [list("Affinity"), list("Terror")];
     let episodes = (0..3u64)
@@ -911,6 +912,7 @@ fn the_prepared_command_keeps_its_wire_bytes_at_the_default_bound() {
         checkpoint: None,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     };
     let default = serde_json::to_string(&prepared(
         &source,

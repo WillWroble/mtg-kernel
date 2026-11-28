@@ -14,6 +14,7 @@ fn config() -> Config {
             },
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         },
         updates: Vec::new(),
         inputs_enabled: true,

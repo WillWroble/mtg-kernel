@@ -18,6 +18,7 @@ pub mod s_update_fixture_v1;
 pub mod search_targets_v1;
 pub mod soft_q_teacher_v1;
 pub mod w_learner_v1;
+pub mod e_learner_v1;
 use e_supported_teacher_v1::ESupportedTeacherOptionsV1;
 use loaded_source_profile_v1::LoadRoleV1;
 use search_targets_v1::SearchTargetsOptionsV1;
@@ -507,6 +508,10 @@ pub struct ExpandedModelSourceV1 {
     /// every existing source keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w_learner: Option<Box<w_learner_v1::WLearnerSourceV1>>,
+    /// MageZero's entities net learner (`e_learner_v1`): as `w_learner`.
+    /// Omitted when absent, so every existing source keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_learner: Option<Box<e_learner_v1::ELearnerSourceV1>>,
 }
 
 /// Inference identity after exact current-feature model/optimizer validation.
@@ -597,6 +602,9 @@ fn load_expanded_inference_any_math_v1(
     }
     if source.w_learner.is_some() {
         return w_learner_v1::load_inference_v1(source);
+    }
+    if source.e_learner.is_some() {
+        return e_learner_v1::load_inference_v1(source);
     }
     let bytes = read_pinned_shared_v1(&source.play_import)?;
     load_expanded_inference_from_bytes_v1(source, &bytes)
@@ -695,6 +703,14 @@ pub(crate) fn load_expanded_update_bound_projection_v1(
             "card semantics refuses wide learner",
         )?;
         return w_learner_v1::load_update_inference_v1(source, &inputs)
+            .map(|identity| (identity, None));
+    }
+    if source.e_learner.is_some() {
+        ensure(
+            before_projection.is_none(),
+            "card semantics refuses entities learner",
+        )?;
+        return e_learner_v1::load_update_inference_v1(source, &inputs)
             .map(|identity| (identity, None));
     }
     let bytes = read_pinned_shared_v1(&source.play_import)?;
@@ -1438,7 +1454,7 @@ fn verify_collection_opponent_sources_v1(
         checked.push(source.clone());
         // An S or wide source keeps its own full load (`s_learner_v1`,
         // `w_learner_v1`) every time.
-        if source.s_learner.is_some() || source.w_learner.is_some() {
+        if source.s_learner.is_some() || source.w_learner.is_some() || source.e_learner.is_some() {
             continue;
         }
         let bytes = read_pinned_shared_v1(&source.play_import)?;
@@ -1510,7 +1526,7 @@ pub(super) struct PinnedOpponentFileV1 {
 pub(super) fn opponent_cache_pins_v1(
     source: &ExpandedModelSourceV1,
 ) -> Result<Option<Vec<PinnedOpponentFileV1>>, String> {
-    if source.s_learner.is_some() || source.w_learner.is_some() {
+    if source.s_learner.is_some() || source.w_learner.is_some() || source.e_learner.is_some() {
         return Ok(None);
     }
     let bytes = read_pinned_shared_v1(&source.play_import)?;
@@ -2697,7 +2713,7 @@ pub(crate) fn load_initial_for_run_v1(
             carried,
         })
     };
-    if source.s_learner.is_some() || source.w_learner.is_some() {
+    if source.s_learner.is_some() || source.w_learner.is_some() || source.e_learner.is_some() {
         ensure(
             semantics.is_none(),
             "card semantics refuses S and wide learners",
@@ -2706,6 +2722,7 @@ pub(crate) fn load_initial_for_run_v1(
     if (!want_carried && semantics.is_none())
         || source.s_learner.is_some()
         || source.w_learner.is_some()
+        || source.e_learner.is_some()
     {
         let (policy, identity) = load_expanded_inference_bound_v1(source, math)?;
         return build_response(&policy, identity, None);
@@ -2776,6 +2793,10 @@ fn check_net8_learner_source_v1(source: &ExpandedModelSourceV1) -> Result<(), St
     ensure(
         source.w_learner.is_none(),
         w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
+        source.e_learner.is_none(),
+        e_learner_v1::E_LEARNER_NET8_REFUSAL_V1,
     )
 }
 
@@ -3279,6 +3300,10 @@ pub(crate) fn validate_ordinary_source_descriptor_v1(
         w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
     )?;
     ensure(
+        source.e_learner.is_none(),
+        e_learner_v1::E_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
         source.checkpoint.is_some(),
         "ordinary parent checkpoint is required",
     )?;
@@ -3438,6 +3463,10 @@ pub fn inspect_fresh_initialization_v1(
     ensure(
         source.w_learner.is_none(),
         w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
+        source.e_learner.is_none(),
+        e_learner_v1::E_LEARNER_NET8_REFUSAL_V1,
     )?;
     ensure(
         source.checkpoint.is_none(),
@@ -5770,6 +5799,15 @@ fn execute_command_v1(
                     "a wide learner collection refuses the London keep offset",
                 )?;
                 w_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
+            } else if source.e_learner.is_some() {
+                ensure(
+                    ex1.is_none()
+                        && episodes
+                            .iter()
+                            .all(|episode| episode.london_keep_offset.is_none()),
+                    "an entities learner refuses EX1/W5 collection and the London keep offset",
+                )?;
+                e_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
             } else {
                 let (mut policy, identity, transfer) =
                     load_collection_policy_and_identity_v1(&source, carried_collect)?;
@@ -6636,10 +6674,16 @@ fn execute_update_inner_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    if source.w_learner.is_some() {
-        // The wide update writes its own record and container; an envelope
-        // seals the container, as it seals net-8's checkpoint.
-        return w_learner_v1::execute_w_update_v1(w_learner_v1::WUpdateInputsV1 {
+    if source.w_learner.is_some() || source.e_learner.is_some() {
+        // The wide and entities updates write their own record and
+        // container; an envelope seals the container, as it seals net-8's
+        // checkpoint.
+        let execute = if source.e_learner.is_some() {
+            e_learner_v1::execute_e_update_v1
+        } else {
+            w_learner_v1::execute_w_update_v1
+        };
+        return execute(w_learner_v1::WUpdateInputsV1 {
             source,
             trajectories,
             learning_rate,
@@ -9569,6 +9613,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         ExpandedSeatBehaviorV1 {
             identity: inference_identity_v1(&source, policy, &test_state(policy)).unwrap(),
@@ -10138,6 +10183,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let error = match load_expanded_inference_v1(&source) {
             Ok(_) => panic!("mismatched source pin accepted"),
@@ -10374,6 +10420,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -10384,6 +10431,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -10527,6 +10575,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let learner_source = shared_source.clone();
         let opponent_source = shared_source;
@@ -10663,6 +10712,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -10673,6 +10723,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -10789,6 +10840,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -10799,6 +10851,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -10935,6 +10988,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let learner_source = shared_source.clone();
         let opponent_source = shared_source;
@@ -11073,6 +11127,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -11089,6 +11144,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -11214,6 +11270,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -11230,6 +11287,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -11368,6 +11426,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -11384,6 +11443,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -11528,6 +11588,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         // Seat 0 (Burn), the opponent: this episode's `opponent.kind` is
         // "initial", i.e. the run config's own `initial_source` checkpoint
@@ -11548,6 +11609,7 @@ pub(crate) mod tests {
             }),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -12214,6 +12276,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         }
     }
 
@@ -12920,6 +12983,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let episodes: Vec<_> = (0..4u64)
             .map(|index| {
@@ -13827,6 +13891,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let mut final_contract = String::new();
         let mut final_encoding = String::new();
@@ -14210,6 +14275,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let collect = |learner: &ExpandedModelSourceV1,
@@ -14646,6 +14712,7 @@ pub(crate) mod tests {
                 checkpoint: None,
                 s_learner: None,
                 w_learner: None,
+                e_learner: None,
             };
             let initial_source = source.clone();
             let decks = [list("Affinity"), list("Terror")];
@@ -15402,6 +15469,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {
@@ -15874,6 +15942,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {
@@ -16027,6 +16096,7 @@ pub(crate) mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {

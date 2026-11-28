@@ -17,6 +17,7 @@ fn config() -> Config {
             },
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         },
         updates: Vec::new(),
         input_mode: StackInputModeV1::Structured,

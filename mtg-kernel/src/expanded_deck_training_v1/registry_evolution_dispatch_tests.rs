@@ -79,6 +79,7 @@ fn source(play_import: PinnedFileV1, checkpoint: Option<PinnedFileV1>) -> Expand
         checkpoint,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     }
 }
 

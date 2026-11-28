@@ -139,6 +139,7 @@ fn end_to_end_binary_and_learner_only_trajectories_match_json_state_sha256_bit_f
         checkpoint: None,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     };
     let deck = |id: &str| {
         let registration =

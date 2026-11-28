@@ -325,6 +325,11 @@ pub struct FrozenPlayPolicyV1 {
     /// net's, under the platform libm (the wide net has no other math). None
     /// unless `install_wide_model_v1` sets it; forks keep it.
     w_model: Option<std::sync::Arc<NativePolicyValueNetWideV1>>,
+    /// MageZero's entities net (`entities_net_v1`, `e_learner_v1`) in place
+    /// of the net-8 forward, on a plain FlatV4 policy shell as the wide net
+    /// is: every V4 forward reads the tensor as an entities graph. None unless
+    /// `install_entities_model_v1` sets it; forks keep it.
+    e_model: Option<std::sync::Arc<crate::entities_net_v1::EntitiesNetV1>>,
 }
 
 /// An installed no-state-digest / no-digests input contract (`no_state_digest_v1`).
@@ -657,6 +662,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -713,6 +719,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -810,6 +817,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -883,6 +891,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -956,6 +965,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1041,6 +1051,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1231,6 +1242,7 @@ impl FrozenPlayPolicyV1 {
             s_model: None,
             s_state_digest_off: false,
             w_model: None,
+            e_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1327,6 +1339,7 @@ impl FrozenPlayPolicyV1 {
             s_model: self.s_model.clone(),
             s_state_digest_off: self.s_state_digest_off,
             w_model: self.w_model.clone(),
+            e_model: self.e_model.clone(),
             training_math: self.training_math,
             inference_cache: self.inference_cache.clone(),
             inference_key: Vec::new(),
@@ -1642,6 +1655,24 @@ impl FrozenPlayPolicyV1 {
     }
 
     pub fn actual_model_identity_v1(&self) -> PlayModelIdentityV1 {
+        if let Some(e_model) = &self.e_model {
+            let weights = format!("{:x}", Sha256::digest(
+                e_model.values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            ));
+            let manifest = format!("{:x}", Sha256::digest(
+                format!("{}\n{:?}", crate::expanded_deck_training_v1::e_learner_v1::E_ARCHITECTURE_V1, e_model.config())
+                    .as_bytes(),
+            ));
+            return PlayModelIdentityV1 {
+                schema: "mtg-kernel-actual-play-model/v1".into(),
+                weights_sha256: weights.clone(),
+                model_parameter_sha256: manifest,
+                embedding_table_sha256: weights,
+                feature_contract_digest: self.model_feature_contract_digest_v1().to_owned(),
+                feature_encoding_digest: self.identity.feature_encoding_digest_v1().to_owned(),
+                card_db_hash: self.identity.destination_card_db_hash_v1().to_owned(),
+            };
+        }
         if let Some(s_model) = &self.s_model {
             return PlayModelIdentityV1 {
                 schema: "mtg-kernel-actual-play-model/v1".into(),
@@ -2221,6 +2252,9 @@ impl FrozenPlayPolicyV1 {
             }
             FreshLineageGenerationV1::V4 => {
                 // As `forward_training_tensor_v4`: native S scores V4 rows.
+                if let Some(e_model) = &self.e_model {
+                    return entities_scores_v1(e_model, common);
+                }
                 if let Some(s_model) = &self.s_model {
                     let (logits, value) = s_model.score_tensor_v1(common)?;
                     return Ok(FrozenPlayDecisionScoresV1 { logits, value });
@@ -2277,6 +2311,9 @@ impl FrozenPlayPolicyV1 {
         &self,
         tensor: &NativeFlatDecisionTensorV4,
     ) -> Result<FrozenPlayDecisionScoresV1, String> {
+        if let Some(e_model) = &self.e_model {
+            return entities_scores_v1(e_model, &tensor.common);
+        }
         if let Some(s_model) = &self.s_model {
             let (logits, value) = s_model.score_tensor_v1(&tensor.common)?;
             return Ok(FrozenPlayDecisionScoresV1 { logits, value });
@@ -2719,6 +2756,9 @@ impl FrozenPlayPolicyV1 {
         &mut self,
         tensor: &NativeFlatDecisionTensorV4,
     ) -> Result<FrozenPlayDecisionScoresV1, String> {
+        if let Some(e_model) = &self.e_model {
+            return entities_scores_v1(e_model, &tensor.common);
+        }
         if let Some(s_model) = &self.s_model {
             let (logits, value) = s_model.score_tensor_v1(&tensor.common)?;
             return Ok(FrozenPlayDecisionScoresV1 { logits, value });
@@ -2885,6 +2925,9 @@ impl FrozenPlayPolicyV1 {
 
     fn score_owned(&mut self) -> Result<FrozenPlayDecisionScoresV1, String> {
         use crate::inference_cache_v1::ForwardPathV1;
+        if self.e_model.is_some() {
+            return self.score_owned_e_v1();
+        }
         if self.s_model.is_some() {
             return self.score_owned_s_v1();
         }
@@ -3198,6 +3241,53 @@ impl FrozenPlayPolicyV1 {
 
     /// `score_owned` under the wide net: the plain V4 tensorization, then the
     /// wide forward, through the prediction cache when one is attached.
+    /// `score_owned` under the entities net: the plain V4 tensorization,
+    /// then the entities forward (no prediction cache).
+    fn score_owned_e_v1(&mut self) -> Result<FrozenPlayDecisionScoresV1, String> {
+        let e_model = self.e_model.clone().ok_or("the entities net is not installed")?;
+        let fresh = self
+            .fresh_successor
+            .as_mut()
+            .ok_or("the entities net requires the V4 scorer")?;
+        fresh
+            .tensorizer
+            .fill(
+                FlatScoringDecisionViewV4::new(self.owned.view(), &fresh.extensions),
+                &mut fresh.tensor,
+            )
+            .map_err(|e| format!("V4 visible tensorization: {e:?}"))?;
+        let scores = entities_scores_v1(&e_model, &fresh.tensor.common)?;
+        require(
+            scores.logits.len() == self.owned.actions.len(),
+            "entities net scored a different action count",
+        )?;
+        Ok(scores)
+    }
+
+    /// Installs the entities net on a plain FlatV4 policy, before any
+    /// prediction cache or probe is attached.
+    pub(crate) fn install_entities_model_v1(
+        &mut self,
+        model: std::sync::Arc<crate::entities_net_v1::EntitiesNetV1>,
+    ) -> Result<(), String> {
+        require(
+            self.fresh_successor
+                .as_ref()
+                .is_some_and(|fresh| !fresh.flat_v7 && !fresh.flat_v8)
+                && self.input_contract.is_none()
+                && self.no_digest_check.is_none()
+                && self.inference_cache.is_none()
+                && self.inference_probe.is_none()
+                && self.s_model.is_none()
+                && self.w_model.is_none()
+                && self.e_model.is_none(),
+            "the entities net installs once, alone, on a plain FlatV4 policy without a cache",
+        )?;
+        self.e_model = Some(model);
+        self.row_cache = Default::default();
+        Ok(())
+    }
+
     fn score_owned_w_v1(&mut self) -> Result<FrozenPlayDecisionScoresV1, String> {
         let w_model = self
             .w_model
@@ -4893,4 +4983,18 @@ mod tests {
         tampered.expected_metadata_sha256 = "0".repeat(64);
         assert!(FrozenPlayPolicyV1::load_v1(&tampered).is_err());
     }
+}
+
+/// The entities net's scores of one V4 decision tensor.
+fn entities_scores_v1(
+    model: &crate::entities_net_v1::EntitiesNetV1,
+    tensor: &NativeFlatDecisionTensorV2,
+) -> Result<FrozenPlayDecisionScoresV1, String> {
+    let graph = crate::entities_graph_v1::graph_of_tensor_v1(tensor)?;
+    let out = model.score(&graph)?;
+    require(
+        out.logits.iter().all(|x| x.is_finite()) && out.value.is_finite(),
+        "invalid entities net output",
+    )?;
+    Ok(FrozenPlayDecisionScoresV1 { logits: out.logits, value: out.value })
 }

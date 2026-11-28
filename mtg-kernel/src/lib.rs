@@ -667,6 +667,8 @@ pub(crate) mod native_policy_value_net_v1;
 // Native S, the W5 XS arm's object transformer (forward, backward, Adam,
 // checkpoint) and its receipt tools. Opt-in: nothing else calls it yet.
 pub mod s_transformer_v1;
+pub mod entities_graph_v1;
+pub mod entities_net_v1;
 #[cfg(feature = "saved-input-scalar-diagnostic")]
 pub mod saved_input_scalar_diagnostic;
 // Shared cfg(test) helper: gates tests that read machine-local sealed

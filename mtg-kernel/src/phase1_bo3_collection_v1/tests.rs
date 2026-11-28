@@ -52,6 +52,7 @@ fn package(policy: &FrozenPlayPolicyV1, choice: PlayDrawChoiceV1) -> CompleteAge
                 },
                 s_learner: None,
                 w_learner: None,
+                e_learner: None,
             },
             identity: ExpandedInferenceIdentityV1 {
                 schema: "mtg-kernel-expanded-deck-inference/v1".into(),
@@ -312,6 +313,7 @@ pub(crate) fn package_v4(
                 },
                 s_learner: None,
                 w_learner: None,
+                e_learner: None,
             },
             identity: ExpandedInferenceIdentityV1 {
                 schema: "mtg-kernel-expanded-deck-inference/v1".into(),

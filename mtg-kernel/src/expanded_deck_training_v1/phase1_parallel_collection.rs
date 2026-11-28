@@ -223,6 +223,12 @@ pub(super) fn collect_parallel_v1(
             "a wide learner refuses EX1 and W5 search collection",
         )?;
         super::w_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
+    } else if source.e_learner.is_some() {
+        ensure(
+            ex1.is_none(),
+            "an entities learner refuses EX1 and W5 search collection",
+        )?;
+        super::e_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
     } else {
         let (mut policy, identity, transfer) =
             super::load_collection_policy_and_identity_v1(&source, carried)?;
@@ -577,6 +583,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let deck = |id: &str| {
             let registration =
@@ -731,6 +738,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let deck = |id: &str| {
             let registration =
@@ -844,6 +852,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let deck = |id: &str| {
             let registration =
@@ -959,6 +968,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let mut model =
             NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())
@@ -1055,6 +1065,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let mut model =
             NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())
@@ -1192,6 +1203,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let registered =
             crate::sideboard::checked_in_pauper_registered_deck_by_id_v1("Burn").unwrap();
@@ -1315,6 +1327,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let deck = |id: &str| {
             let registration =

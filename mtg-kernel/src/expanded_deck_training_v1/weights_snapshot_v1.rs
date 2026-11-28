@@ -371,6 +371,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {

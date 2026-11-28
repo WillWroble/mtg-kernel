@@ -1145,6 +1145,7 @@ pub fn update_bo3_gameplay_v1(
             feature_transfer: parent.origin.source.feature_transfer.clone(),
             s_learner: None,
             w_learner: None,
+            e_learner: None,
         };
         let (readback, checkpoint) = load_state(&source)?;
         require(
@@ -1271,6 +1272,7 @@ pub fn update_bo3_gameplay_v1(
         feature_transfer: parent.origin.source.feature_transfer.clone(),
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     };
     let (readback, restored) = load_state(&source)?;
     require(

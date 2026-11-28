@@ -155,6 +155,7 @@ fn london_60_game_update_receipt_v1(
         checkpoint: None,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
     };
     let episodes: Vec<_> = (0..EPISODES)
         .map(|index| episode(index, priority_windows))

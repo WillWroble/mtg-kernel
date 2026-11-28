@@ -1,0 +1,1150 @@
+//! MageZero's `entities` network (NetGraph with `flat_zones: "entities"`,
+//! WillWroble/MageZero `src/magezero/model.py`), in Rust, with forward,
+//! backward and Adam.
+//!
+//! **Architecture** (the P2-1 recipe at d128): every node starts from its
+//! type embedding; a leaf adds its vocab row plus `value * value_vector`
+//! ("scaled" value encoding). Two top-down local passes, one pre-norm
+//! transformer layer per node type, run ROOT -> PLAYER -> STACK_OBJECT ->
+//! PERMANENT -> CARD -> ABILITY ("sequential": each stage reads the stages
+//! before it): each node attends over itself, its leaves and its parents
+//! (containment and pointer edges reversed), each token plus its edge label's
+//! embedding. Then a global pre-norm encoder over `[CLS, internal nodes]`
+//! with a final LayerNorm. The policy head scores each candidate node (legal
+//! actions only); the value is `tanh(s_own - s_opp)` over the two PLAYER
+//! tokens, the own player being the one with the `IsDecisionPlayer` leaf.
+//! Leaf dropout (training only) spares that leaf. GELU is exact (erf).
+//!
+//! **Arithmetic.** f32, no determinism contract beyond the seeded leaf
+//! dropout. Parameters are one flat vector ([`LayoutV1`]), so Adam and
+//! checkpoints are plain slices. Gradients come from a small reverse-mode
+//! tape ([`Tape`]) whose ops mirror the PyTorch modules.
+
+use std::collections::HashMap;
+
+pub const ROOT: u8 = 0;
+pub const PLAYER: u8 = 1;
+pub const ZONE: u8 = 2;
+pub const STACK_OBJECT: u8 = 3;
+pub const PERMANENT: u8 = 4;
+pub const CARD: u8 = 5;
+pub const ABILITY: u8 = 6;
+pub const LEAF: u8 = 7;
+const NODE_TYPES: usize = 8;
+/// Down-pass order (NetGraph's STAGES reversed). ZONE has no nodes in the
+/// entities view, so it gets no layer.
+const LOCAL_TYPES: [u8; 6] = [ROOT, PLAYER, STACK_OBJECT, PERMANENT, CARD, ABILITY];
+
+/// Edge label row of containment (a node's leaves and its abilities).
+pub const EDGE_NONE: u16 = 0;
+/// Edge label row of a card's name leaf.
+pub const EDGE_NAME: u16 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfigV1 {
+    pub d_model: usize,
+    pub heads: usize,
+    pub ffn: usize,
+    pub passes: usize,
+    pub global_layers: usize,
+    pub head_hidden: usize,
+    pub leaf_vocab: usize,
+    pub edge_vocab: usize,
+    /// The leaf row whose leaf marks the deciding player.
+    pub decision_row: usize,
+    pub embed_std: f32,
+    pub leaf_dropout: f32,
+}
+
+impl ConfigV1 {
+    /// The P2-1 recipe: d128, FF 256, 4 heads, 2 down passes, 2 global
+    /// layers, embed_std 0.02, leaf dropout 0.1.
+    pub fn p2_v1(leaf_vocab: usize, edge_vocab: usize, decision_row: usize) -> Self {
+        Self {
+            d_model: 128,
+            heads: 4,
+            ffn: 256,
+            passes: 2,
+            global_layers: 2,
+            head_hidden: 256,
+            leaf_vocab,
+            edge_vocab,
+            decision_row,
+            embed_std: 0.02,
+            leaf_dropout: 0.1,
+        }
+    }
+}
+
+/// A Linear's offsets: weight `[out, in]` row-major, then bias `[out]`.
+#[derive(Clone, Copy, Debug)]
+struct LinearIdx {
+    w: usize,
+    b: usize,
+    i: usize,
+    o: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NormIdx {
+    g: usize,
+    b: usize,
+}
+
+/// One pre-norm transformer layer (`nn.TransformerEncoderLayer`).
+#[derive(Clone, Copy, Debug)]
+struct BlockIdx {
+    norm1: NormIdx,
+    q: LinearIdx,
+    k: LinearIdx,
+    v: LinearIdx,
+    out: LinearIdx,
+    norm2: NormIdx,
+    ff1: LinearIdx,
+    ff2: LinearIdx,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutV1 {
+    config: ConfigV1,
+    leaf: usize,
+    edge: usize,
+    node_type: usize,
+    value_vector: usize,
+    cls: usize,
+    /// `[pass][LOCAL_TYPES index]`.
+    local: Vec<Vec<BlockIdx>>,
+    global: Vec<BlockIdx>,
+    final_norm: NormIdx,
+    policy: (LinearIdx, LinearIdx),
+    value: (LinearIdx, LinearIdx),
+    len: usize,
+}
+
+impl LayoutV1 {
+    pub fn of(config: ConfigV1) -> Self {
+        let d = config.d_model;
+        let mut len = 0;
+        let mut take = |n: usize| {
+            len += n;
+            len - n
+        };
+        let linear = |take: &mut dyn FnMut(usize) -> usize, i: usize, o: usize| LinearIdx {
+            w: take(o * i),
+            b: take(o),
+            i,
+            o,
+        };
+        let leaf = take(config.leaf_vocab * d);
+        let edge = take(config.edge_vocab * d);
+        let node_type = take(NODE_TYPES * d);
+        let value_vector = take(d);
+        let cls = take(d);
+        let block = |take: &mut dyn FnMut(usize) -> usize| {
+            let norm1 = NormIdx { g: take(d), b: take(d) };
+            // `in_proj` is q, k, v stacked, as PyTorch stores it.
+            let (qw, kw, vw) = (take(d * d), take(d * d), take(d * d));
+            let (qb, kb, vb) = (take(d), take(d), take(d));
+            let q = LinearIdx { w: qw, b: qb, i: d, o: d };
+            let k = LinearIdx { w: kw, b: kb, i: d, o: d };
+            let v = LinearIdx { w: vw, b: vb, i: d, o: d };
+            let out = linear(take, d, d);
+            let norm2 = NormIdx { g: take(d), b: take(d) };
+            let ff1 = linear(take, d, config.ffn);
+            let ff2 = linear(take, config.ffn, d);
+            BlockIdx { norm1, q, k, v, out, norm2, ff1, ff2 }
+        };
+        let local = (0..config.passes)
+            .map(|_| LOCAL_TYPES.iter().map(|_| block(&mut take)).collect())
+            .collect();
+        let global = (0..config.global_layers).map(|_| block(&mut take)).collect();
+        let final_norm = NormIdx { g: take(d), b: take(d) };
+        let policy = (linear(&mut take, d, config.head_hidden), linear(&mut take, config.head_hidden, 1));
+        let value = (linear(&mut take, d, config.head_hidden), linear(&mut take, config.head_hidden, 1));
+        Self {
+            config,
+            leaf,
+            edge,
+            node_type,
+            value_vector,
+            cls,
+            local,
+            global,
+            final_norm,
+            policy,
+            value,
+            len,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = &BlockIdx> {
+        self.local.iter().flatten().chain(&self.global)
+    }
+}
+
+/// One decision as a typed graph (MageZero's `Graphs` for one state).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EntityGraphV1 {
+    pub node_type: Vec<u8>,
+    /// Per node: the leaf's vocab row (unused for typed nodes).
+    pub leaf_row: Vec<u32>,
+    /// Per node: the leaf's numeric value (0 for typed nodes).
+    pub leaf_value: Vec<f32>,
+    /// `(child, parent, edge label row)`.
+    pub edges: Vec<(u32, u32, u16)>,
+    /// The candidate node of each legal action, in action order.
+    pub candidates: Vec<u32>,
+}
+
+impl EntityGraphV1 {
+    pub fn validate(&self, config: &ConfigV1) -> Result<(), String> {
+        let n = self.node_type.len();
+        if self.leaf_row.len() != n || self.leaf_value.len() != n {
+            return Err("entities graph node arrays differ in length".into());
+        }
+        for (i, &t) in self.node_type.iter().enumerate() {
+            if t as usize >= NODE_TYPES || t == ZONE {
+                return Err(format!("entities graph node {i} has type {t}"));
+            }
+            if t == LEAF && (self.leaf_row[i] as usize >= config.leaf_vocab || !self.leaf_value[i].is_finite()) {
+                return Err(format!("entities graph leaf {i} is out of range"));
+            }
+        }
+        for &(c, p, l) in &self.edges {
+            if c as usize >= n || p as usize >= n || l as usize >= config.edge_vocab {
+                return Err("entities graph edge out of range".into());
+            }
+            if self.node_type[p as usize] == LEAF {
+                return Err("entities graph edge has a leaf parent".into());
+            }
+        }
+        if self.candidates.is_empty() {
+            return Err("entities graph has no candidates".into());
+        }
+        if self.candidates.iter().any(|&c| c as usize >= n || self.node_type[c as usize] == LEAF) {
+            return Err("entities graph candidate is not an internal node".into());
+        }
+        let players = self.node_type.iter().filter(|&&t| t == PLAYER).count();
+        if players != 2 {
+            return Err(format!("entities graph has {players} players"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- the tape
+
+type Id = usize;
+
+enum Op {
+    /// Rows of a parameter table: `[rows.len(), width]`.
+    Gather { table: usize, width: usize, rows: Vec<usize> },
+    /// One parameter vector: `[1, width]`.
+    Param { off: usize },
+    Linear { x: Id, l: LinearIdx },
+    Add { a: Id, b: Id },
+    /// `x[r] += scale[r] * w[off..off + width]`.
+    AddScaled { x: Id, off: usize, scale: Vec<f32> },
+    Norm { x: Id, n: NormIdx, mean: Vec<f32>, rstd: Vec<f32> },
+    Gelu { x: Id },
+    Relu { x: Id },
+    Rows { x: Id, idx: Vec<usize> },
+    /// `base` with `rows` replaced by `src`'s rows (`index_copy`).
+    Replace { base: Id, src: Id, rows: Vec<usize> },
+    Concat { parts: Vec<Id> },
+    /// Multi-head attention: query `i` attends over `keys[i]` (rows of k, v).
+    Attend { q: Id, k: Id, v: Id, keys: Vec<Vec<usize>>, probs: Vec<f32> },
+}
+
+struct Tape<'m> {
+    w: &'m [f32],
+    heads: usize,
+    vals: Vec<Vec<f32>>,
+    width: Vec<usize>,
+    ops: Vec<Op>,
+}
+
+impl<'m> Tape<'m> {
+    fn new(w: &'m [f32], heads: usize) -> Self {
+        Self { w, heads, vals: Vec::new(), width: Vec::new(), ops: Vec::new() }
+    }
+
+    fn push(&mut self, op: Op, val: Vec<f32>, width: usize) -> Id {
+        self.ops.push(op);
+        self.vals.push(val);
+        self.width.push(width);
+        self.vals.len() - 1
+    }
+
+    fn rows(&self, x: Id) -> usize {
+        self.vals[x].len() / self.width[x]
+    }
+
+    fn gather(&mut self, table: usize, width: usize, rows: Vec<usize>) -> Id {
+        let mut val = Vec::with_capacity(rows.len() * width);
+        for &r in &rows {
+            val.extend_from_slice(&self.w[table + r * width..table + (r + 1) * width]);
+        }
+        self.push(Op::Gather { table, width, rows }, val, width)
+    }
+
+    fn param(&mut self, off: usize, width: usize) -> Id {
+        let val = self.w[off..off + width].to_vec();
+        self.push(Op::Param { off }, val, width)
+    }
+
+    fn linear(&mut self, x: Id, l: LinearIdx) -> Id {
+        let n = self.rows(x);
+        let mut y = Vec::with_capacity(n * l.o);
+        for _ in 0..n {
+            y.extend_from_slice(&self.w[l.b..l.b + l.o]);
+        }
+        let (xs, w) = (&self.vals[x], self.w);
+        for r in 0..n {
+            let xr = &xs[r * l.i..(r + 1) * l.i];
+            let yr = &mut y[r * l.o..(r + 1) * l.o];
+            for (o, out) in yr.iter_mut().enumerate() {
+                let wr = &w[l.w + o * l.i..l.w + (o + 1) * l.i];
+                *out += dot(xr, wr);
+            }
+        }
+        self.push(Op::Linear { x, l }, y, l.o)
+    }
+
+    fn add(&mut self, a: Id, b: Id) -> Id {
+        let val = self.vals[a].iter().zip(&self.vals[b]).map(|(x, y)| x + y).collect();
+        let width = self.width[a];
+        self.push(Op::Add { a, b }, val, width)
+    }
+
+    fn add_scaled(&mut self, x: Id, off: usize, scale: Vec<f32>) -> Id {
+        let width = self.width[x];
+        let mut val = self.vals[x].clone();
+        for (r, s) in scale.iter().enumerate() {
+            for (out, w) in val[r * width..(r + 1) * width].iter_mut().zip(&self.w[off..off + width]) {
+                *out += s * w;
+            }
+        }
+        self.push(Op::AddScaled { x, off, scale }, val, width)
+    }
+
+    fn norm(&mut self, x: Id, n: NormIdx) -> Id {
+        let width = self.width[x];
+        let rows = self.rows(x);
+        let (mut mean, mut rstd) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+        let mut val = vec![0.0; rows * width];
+        for r in 0..rows {
+            let xr = &self.vals[x][r * width..(r + 1) * width];
+            let m = xr.iter().sum::<f32>() / width as f32;
+            let var = xr.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / width as f32;
+            let s = 1.0 / (var + 1e-5).sqrt();
+            for c in 0..width {
+                val[r * width + c] = (xr[c] - m) * s * self.w[n.g + c] + self.w[n.b + c];
+            }
+            mean.push(m);
+            rstd.push(s);
+        }
+        self.push(Op::Norm { x, n, mean, rstd }, val, width)
+    }
+
+    fn gelu(&mut self, x: Id) -> Id {
+        let val = self.vals[x].iter().map(|&v| gelu(v)).collect();
+        let width = self.width[x];
+        self.push(Op::Gelu { x }, val, width)
+    }
+
+    fn relu(&mut self, x: Id) -> Id {
+        let val = self.vals[x].iter().map(|&v| v.max(0.0)).collect();
+        let width = self.width[x];
+        self.push(Op::Relu { x }, val, width)
+    }
+
+    fn select(&mut self, x: Id, idx: Vec<usize>) -> Id {
+        let width = self.width[x];
+        let mut val = Vec::with_capacity(idx.len() * width);
+        for &r in &idx {
+            val.extend_from_slice(&self.vals[x][r * width..(r + 1) * width]);
+        }
+        self.push(Op::Rows { x, idx }, val, width)
+    }
+
+    fn replace(&mut self, base: Id, src: Id, rows: Vec<usize>) -> Id {
+        let width = self.width[base];
+        let mut val = self.vals[base].clone();
+        for (k, &r) in rows.iter().enumerate() {
+            val[r * width..(r + 1) * width].copy_from_slice(&self.vals[src][k * width..(k + 1) * width]);
+        }
+        self.push(Op::Replace { base, src, rows }, val, width)
+    }
+
+    fn concat(&mut self, parts: Vec<Id>) -> Id {
+        let width = self.width[parts[0]];
+        let val = parts.iter().flat_map(|&p| self.vals[p].iter().copied()).collect();
+        self.push(Op::Concat { parts }, val, width)
+    }
+
+    fn attend(&mut self, q: Id, k: Id, v: Id, keys: Vec<Vec<usize>>) -> Id {
+        let d = self.width[q];
+        let (h, dh) = (self.heads, d / self.heads);
+        let scale = 1.0 / (dh as f32).sqrt();
+        let mut out = vec![0.0; keys.len() * d];
+        let mut probs = Vec::new();
+        let (qs, ks, vs) = (&self.vals[q], &self.vals[k], &self.vals[v]);
+        for (i, list) in keys.iter().enumerate() {
+            for head in 0..h {
+                let qi = &qs[i * d + head * dh..i * d + (head + 1) * dh];
+                let start = probs.len();
+                for &j in list {
+                    let kj = &ks[j * d + head * dh..j * d + (head + 1) * dh];
+                    probs.push(qi.iter().zip(kj).map(|(a, b)| a * b).sum::<f32>() * scale);
+                }
+                let p = &mut probs[start..];
+                let m = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0;
+                for x in p.iter_mut() {
+                    *x = (*x - m).exp();
+                    sum += *x;
+                }
+                for x in p.iter_mut() {
+                    *x /= sum;
+                }
+                let oi = &mut out[i * d + head * dh..i * d + (head + 1) * dh];
+                for (&j, &pj) in list.iter().zip(&probs[start..]) {
+                    for (o, vj) in oi.iter_mut().zip(&vs[j * d + head * dh..j * d + (head + 1) * dh]) {
+                        *o += pj * vj;
+                    }
+                }
+            }
+        }
+        self.push(Op::Attend { q, k, v, keys, probs }, out, d)
+    }
+
+    /// Back-propagates `seed` (gradients of the given outputs) into `grad`.
+    fn backward(&self, seed: Vec<(Id, Vec<f32>)>, grad: &mut [f32]) {
+        let mut g: Vec<Option<Vec<f32>>> = (0..self.vals.len()).map(|_| None).collect();
+        for (id, s) in seed {
+            acc(&mut g, id, &s, self.vals[id].len());
+        }
+        for id in (0..self.ops.len()).rev() {
+            let Some(dy) = g[id].take() else { continue };
+            let width = self.width[id];
+            match &self.ops[id] {
+                Op::Gather { table, width, rows } => {
+                    for (k, &r) in rows.iter().enumerate() {
+                        for c in 0..*width {
+                            grad[table + r * width + c] += dy[k * width + c];
+                        }
+                    }
+                }
+                Op::Param { off } => {
+                    for (gw, d) in grad[*off..*off + width].iter_mut().zip(&dy) {
+                        *gw += d;
+                    }
+                }
+                Op::Linear { x, l } => {
+                    let xs = &self.vals[*x];
+                    let n = xs.len() / l.i;
+                    let mut dx = vec![0.0; xs.len()];
+                    for r in 0..n {
+                        let dyr = &dy[r * l.o..(r + 1) * l.o];
+                        let xr = &xs[r * l.i..(r + 1) * l.i];
+                        let dxr = &mut dx[r * l.i..(r + 1) * l.i];
+                        for (o, &d) in dyr.iter().enumerate() {
+                            if d == 0.0 {
+                                continue;
+                            }
+                            grad[l.b + o] += d;
+                            let wr = &self.w[l.w + o * l.i..l.w + (o + 1) * l.i];
+                            let gr = &mut grad[l.w + o * l.i..l.w + (o + 1) * l.i];
+                            for c in 0..l.i {
+                                dxr[c] += d * wr[c];
+                                gr[c] += d * xr[c];
+                            }
+                        }
+                    }
+                    acc(&mut g, *x, &dx, xs.len());
+                }
+                Op::Add { a, b } => {
+                    acc(&mut g, *a, &dy, dy.len());
+                    acc(&mut g, *b, &dy, dy.len());
+                }
+                Op::AddScaled { x, off, scale } => {
+                    for (r, s) in scale.iter().enumerate() {
+                        for c in 0..width {
+                            grad[off + c] += s * dy[r * width + c];
+                        }
+                    }
+                    acc(&mut g, *x, &dy, dy.len());
+                }
+                Op::Norm { x, n, mean, rstd } => {
+                    let xs = &self.vals[*x];
+                    let mut dx = vec![0.0; xs.len()];
+                    for r in 0..mean.len() {
+                        let xr = &xs[r * width..(r + 1) * width];
+                        let dyr = &dy[r * width..(r + 1) * width];
+                        let (m, s) = (mean[r], rstd[r]);
+                        let (mut sum_g, mut sum_gx) = (0.0, 0.0);
+                        for c in 0..width {
+                            let xhat = (xr[c] - m) * s;
+                            grad[n.g + c] += dyr[c] * xhat;
+                            grad[n.b + c] += dyr[c];
+                            let gc = dyr[c] * self.w[n.g + c];
+                            sum_g += gc;
+                            sum_gx += gc * xhat;
+                        }
+                        let inv = 1.0 / width as f32;
+                        for c in 0..width {
+                            let xhat = (xr[c] - m) * s;
+                            let gc = dyr[c] * self.w[n.g + c];
+                            dx[r * width + c] = s * (gc - inv * sum_g - xhat * inv * sum_gx);
+                        }
+                    }
+                    acc(&mut g, *x, &dx, xs.len());
+                }
+                Op::Gelu { x } => {
+                    let dx: Vec<f32> = self.vals[*x].iter().zip(&dy).map(|(&v, d)| d * gelu_grad(v)).collect();
+                    acc(&mut g, *x, &dx, dx.len());
+                }
+                Op::Relu { x } => {
+                    let dx: Vec<f32> =
+                        self.vals[*x].iter().zip(&dy).map(|(&v, &d)| if v > 0.0 { d } else { 0.0 }).collect();
+                    acc(&mut g, *x, &dx, dx.len());
+                }
+                Op::Rows { x, idx } => {
+                    let mut dx = vec![0.0; self.vals[*x].len()];
+                    for (k, &r) in idx.iter().enumerate() {
+                        for c in 0..width {
+                            dx[r * width + c] += dy[k * width + c];
+                        }
+                    }
+                    acc(&mut g, *x, &dx, dx.len());
+                }
+                Op::Replace { base, src, rows } => {
+                    let mut db = dy.clone();
+                    let mut ds = vec![0.0; rows.len() * width];
+                    for (k, &r) in rows.iter().enumerate() {
+                        ds[k * width..(k + 1) * width].copy_from_slice(&dy[r * width..(r + 1) * width]);
+                        db[r * width..(r + 1) * width].fill(0.0);
+                    }
+                    acc(&mut g, *base, &db, db.len());
+                    acc(&mut g, *src, &ds, ds.len());
+                }
+                Op::Concat { parts } => {
+                    let mut at = 0;
+                    for &p in parts {
+                        let len = self.vals[p].len();
+                        acc(&mut g, p, &dy[at..at + len], len);
+                        at += len;
+                    }
+                }
+                Op::Attend { q, k, v, keys, probs } => {
+                    let d = width;
+                    let (h, dh) = (self.heads, d / self.heads);
+                    let scale = 1.0 / (dh as f32).sqrt();
+                    let (qs, ks, vs) = (&self.vals[*q], &self.vals[*k], &self.vals[*v]);
+                    let (mut dq, mut dk, mut dv) = (vec![0.0; qs.len()], vec![0.0; ks.len()], vec![0.0; vs.len()]);
+                    let mut at = 0;
+                    let mut dp = Vec::new();
+                    for (i, list) in keys.iter().enumerate() {
+                        for head in 0..h {
+                            let (lo, hi) = (head * dh, (head + 1) * dh);
+                            let p = &probs[at..at + list.len()];
+                            at += list.len();
+                            let dout = &dy[i * d + lo..i * d + hi];
+                            dp.clear();
+                            for (&j, &pj) in list.iter().zip(p) {
+                                let vj = &vs[j * d + lo..j * d + hi];
+                                dp.push(dout.iter().zip(vj).map(|(a, b)| a * b).sum::<f32>());
+                                for (dvj, o) in dv[j * d + lo..j * d + hi].iter_mut().zip(dout) {
+                                    *dvj += pj * o;
+                                }
+                            }
+                            let dot: f32 = p.iter().zip(&dp).map(|(a, b)| a * b).sum();
+                            for ((&j, &pj), &dpj) in list.iter().zip(p).zip(&dp) {
+                                let ds = pj * (dpj - dot) * scale;
+                                for c in lo..hi {
+                                    dq[i * d + c] += ds * ks[j * d + c];
+                                    dk[j * d + c] += ds * qs[i * d + c];
+                                }
+                            }
+                        }
+                    }
+                    acc(&mut g, *q, &dq, dq.len());
+                    acc(&mut g, *k, &dk, dk.len());
+                    acc(&mut g, *v, &dv, dv.len());
+                }
+            }
+        }
+    }
+}
+
+/// A dot product in 8 lanes, so it vectorizes.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for k in 0..8 {
+            lanes[k] += x[k] * y[k];
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
+}
+
+fn acc(g: &mut [Option<Vec<f32>>], id: Id, d: &[f32], len: usize) {
+    match &mut g[id] {
+        Some(x) => x.iter_mut().zip(d).for_each(|(a, b)| *a += b),
+        slot => {
+            debug_assert_eq!(d.len(), len);
+            *slot = Some(d.to_vec());
+        }
+    }
+}
+
+fn erf(x: f32) -> f32 {
+    // Abramowitz and Stegun 7.1.26 in f64 (|error| < 1.5e-7).
+    let x = x as f64;
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+            * t
+            * (-x * x).exp();
+    (if x >= 0.0 { y } else { -y }) as f32
+}
+
+fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+fn gelu_grad(x: f32) -> f32 {
+    let cdf = 0.5 * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2));
+    let pdf = (-0.5 * x * x).exp() / (2.0 * std::f32::consts::PI).sqrt();
+    cdf + x * pdf
+}
+
+// --------------------------------------------------------------- the model
+
+/// SplitMix64: parameter init and leaf dropout.
+#[derive(Clone, Debug)]
+pub struct RngV1(u64);
+
+impl RngV1 {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn unit(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn uniform(&mut self, bound: f32) -> f32 {
+        (2.0 * self.unit() - 1.0) * bound
+    }
+
+    fn normal(&mut self) -> f32 {
+        let u1 = ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EntitiesNetV1 {
+    pub layout: LayoutV1,
+    pub values: Vec<f32>,
+}
+
+/// One forward's outputs.
+pub struct OutputV1 {
+    pub logits: Vec<f32>,
+    pub value: f32,
+}
+
+/// What [`EntitiesNetV1::forward`] keeps for the backward pass.
+struct Forward<'m> {
+    tape: Tape<'m>,
+    logits: Id,
+    score: Id,
+    sign: [f32; 2],
+    value: f32,
+}
+
+impl EntitiesNetV1 {
+    /// PyTorch's initialization: embedding rows N(0, embed_std²) (the edge
+    /// table's padding row 0 aside, since row 0 is containment here), CLS
+    /// N(0, 1), `in_proj` Xavier-uniform with zero bias, `out_proj` default
+    /// weight with zero bias, other Linears U(±1/sqrt(in)), LayerNorm 1 / 0.
+    pub fn init(config: ConfigV1, seed: u64) -> Self {
+        let layout = LayoutV1::of(config);
+        let mut w = vec![0.0f32; layout.len];
+        let mut rng = RngV1::new(seed);
+        let d = config.d_model;
+        let std = config.embed_std;
+        let tables = [
+            (layout.leaf, config.leaf_vocab * d),
+            (layout.edge, config.edge_vocab * d),
+            (layout.node_type, NODE_TYPES * d),
+            (layout.value_vector, d),
+        ];
+        for (off, len) in tables {
+            w[off..off + len].iter_mut().for_each(|x| *x = std * rng.normal());
+        }
+        w[layout.cls..layout.cls + d].iter_mut().for_each(|x| *x = rng.normal());
+        let default = |w: &mut [f32], l: LinearIdx, rng: &mut RngV1| {
+            let bound = 1.0 / (l.i as f32).sqrt();
+            w[l.w..l.w + l.o * l.i].iter_mut().for_each(|x| *x = rng.uniform(bound));
+            w[l.b..l.b + l.o].iter_mut().for_each(|x| *x = rng.uniform(bound));
+        };
+        let norm = |w: &mut [f32], n: NormIdx| w[n.g..n.g + d].fill(1.0);
+        for b in layout.blocks() {
+            norm(&mut w, b.norm1);
+            norm(&mut w, b.norm2);
+            let xavier = (6.0 / (d + 3 * d) as f32).sqrt();
+            for l in [b.q, b.k, b.v] {
+                w[l.w..l.w + d * d].iter_mut().for_each(|x| *x = rng.uniform(xavier));
+            }
+            let bound = 1.0 / (d as f32).sqrt();
+            w[b.out.w..b.out.w + d * d].iter_mut().for_each(|x| *x = rng.uniform(bound));
+            default(&mut w, b.ff1, &mut rng);
+            default(&mut w, b.ff2, &mut rng);
+        }
+        norm(&mut w, layout.final_norm);
+        for l in [layout.policy.0, layout.policy.1, layout.value.0, layout.value.1] {
+            default(&mut w, l, &mut rng);
+        }
+        Self { layout, values: w }
+    }
+
+    pub fn from_values(config: ConfigV1, values: Vec<f32>) -> Result<Self, String> {
+        let layout = LayoutV1::of(config);
+        if values.len() != layout.len {
+            return Err(format!("entities net expects {} parameters, got {}", layout.len, values.len()));
+        }
+        Ok(Self { layout, values })
+    }
+
+    pub fn config(&self) -> ConfigV1 {
+        self.layout.config
+    }
+
+    /// Scores one decision (inference: no dropout).
+    pub fn score(&self, graph: &EntityGraphV1) -> Result<OutputV1, String> {
+        let f = self.forward(graph, None)?;
+        Ok(OutputV1 { logits: f.tape.vals[f.logits].clone(), value: f.value })
+    }
+
+    /// One pre-norm transformer layer whose queries are `nodes` and whose
+    /// keys are `keys[i]` rows of `[nodes, tokens]` (`LocalLayer` /
+    /// `TransformerEncoderLayer`): attention, then the FFN, with residuals.
+    fn block(&self, t: &mut Tape<'_>, b: &BlockIdx, nodes: Id, tokens: Option<Id>, keys: Vec<Vec<usize>>) -> Id {
+        let xn = t.norm(nodes, b.norm1);
+        let q = t.linear(xn, b.q);
+        let kv_in = match tokens {
+            Some(tok) => {
+                let tn = t.norm(tok, b.norm1);
+                t.concat(vec![xn, tn])
+            }
+            None => xn,
+        };
+        let k = t.linear(kv_in, b.k);
+        let v = t.linear(kv_in, b.v);
+        let a = t.attend(q, k, v, keys);
+        let o = t.linear(a, b.out);
+        let x = t.add(nodes, o);
+        let xn2 = t.norm(x, b.norm2);
+        let f1 = t.linear(xn2, b.ff1);
+        let f1 = t.gelu(f1);
+        let f2 = t.linear(f1, b.ff2);
+        t.add(x, f2)
+    }
+
+    fn forward<'m>(&'m self, g: &EntityGraphV1, mut dropout: Option<&mut RngV1>) -> Result<Forward<'m>, String> {
+        let config = self.layout.config;
+        g.validate(&config)?;
+        let lay = &self.layout;
+        let d = config.d_model;
+        let n = g.node_type.len();
+        let mut t = Tape::new(&self.values, config.heads);
+
+        // Visible leaves (leaf dropout spares the deciding player's leaf).
+        let visible: Vec<bool> = (0..n)
+            .map(|i| {
+                g.node_type[i] == LEAF
+                    && match dropout.as_deref_mut() {
+                        Some(rng) if config.leaf_dropout > 0.0 && g.leaf_row[i] as usize != config.decision_row => {
+                            rng.unit() >= config.leaf_dropout
+                        }
+                        _ => true,
+                    }
+            })
+            .collect();
+
+        // Initial embeddings: type, plus a leaf's row and scaled value.
+        let types = t.gather(lay.node_type, d, g.node_type.iter().map(|&x| x as usize).collect());
+        let leaves: Vec<usize> = (0..n).filter(|&i| visible[i]).collect();
+        let mut h = types;
+        if !leaves.is_empty() {
+            let rows = t.gather(lay.leaf, d, leaves.iter().map(|&i| g.leaf_row[i] as usize).collect());
+            let rows = t.add_scaled(rows, lay.value_vector, leaves.iter().map(|&i| g.leaf_value[i]).collect());
+            let typed = t.select(h, leaves.clone());
+            let leaf_h = t.add(typed, rows);
+            h = t.replace(h, leaf_h, leaves);
+        }
+
+        // Down passes: each node's tokens are its visible leaves and its
+        // internal parents, each plus its edge label.
+        let mut stages = Vec::new();
+        for &ty in &LOCAL_TYPES {
+            let nodes: Vec<usize> = (0..n).filter(|&i| g.node_type[i] == ty).collect();
+            if nodes.is_empty() {
+                stages.push(None);
+                continue;
+            }
+            let pos: HashMap<usize, usize> = nodes.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+            let (mut src, mut label, mut owner) = (Vec::new(), Vec::new(), Vec::new());
+            for &(c, p, l) in &g.edges {
+                let (c, p) = (c as usize, p as usize);
+                if g.node_type[c] == LEAF {
+                    if visible[c] {
+                        if let Some(&k) = pos.get(&p) {
+                            src.push(c);
+                            label.push(l as usize);
+                            owner.push(k);
+                        }
+                    }
+                } else if let Some(&k) = pos.get(&c) {
+                    src.push(p);
+                    label.push(l as usize);
+                    owner.push(k);
+                }
+            }
+            let mut keys: Vec<Vec<usize>> = (0..nodes.len()).map(|k| vec![k]).collect();
+            for (j, &k) in owner.iter().enumerate() {
+                keys[k].push(nodes.len() + j);
+            }
+            stages.push(Some((nodes, src, label, keys)));
+        }
+        for pass in 0..config.passes {
+            for (s, stage) in stages.iter().enumerate() {
+                let Some((nodes, src, label, keys)) = stage else { continue };
+                let x = t.select(h, nodes.clone());
+                let tokens = if src.is_empty() {
+                    None
+                } else {
+                    let tok = t.select(h, src.clone());
+                    let lbl = t.gather(lay.edge, d, label.clone());
+                    Some(t.add(tok, lbl))
+                };
+                let out = self.block(&mut t, &lay.local[pass][s], x, tokens, keys.clone());
+                h = t.replace(h, out, nodes.clone());
+            }
+        }
+
+        // Global layers over [CLS, internal nodes].
+        let internal: Vec<usize> = (0..n).filter(|&i| g.node_type[i] != LEAF).collect();
+        let cls = t.param(lay.cls, d);
+        let body = t.select(h, internal.clone());
+        let mut x = t.concat(vec![cls, body]);
+        let all: Vec<usize> = (0..=internal.len()).collect();
+        for b in &lay.global {
+            x = self.block(&mut t, b, x, None, vec![all.clone(); internal.len() + 1]);
+        }
+        let z = t.norm(x, lay.final_norm);
+        let slot: HashMap<usize, usize> = internal.iter().enumerate().map(|(k, &i)| (i, k + 1)).collect();
+
+        // Policy: each candidate node's score.
+        let cand = t.select(z, g.candidates.iter().map(|c| slot[&(*c as usize)]).collect());
+        let p1 = t.linear(cand, lay.policy.0);
+        let p1 = t.relu(p1);
+        let logits = t.linear(p1, lay.policy.1);
+
+        // Value: tanh(own player's score - the opponent's).
+        let players: Vec<usize> = (0..n).filter(|&i| g.node_type[i] == PLAYER).collect();
+        let own = |p: usize| {
+            g.edges.iter().any(|&(c, q, _)| {
+                q as usize == p && g.node_type[c as usize] == LEAF && g.leaf_row[c as usize] as usize == config.decision_row
+            })
+        };
+        let sign = [players[0], players[1]].map(|p| if own(p) { 1.0 } else { -1.0 });
+        if sign[0] == sign[1] {
+            return Err("entities graph needs exactly one deciding player".into());
+        }
+        let pz = t.select(z, players.iter().map(|p| slot[p]).collect());
+        let v1 = t.linear(pz, lay.value.0);
+        let v1 = t.relu(v1);
+        let score = t.linear(v1, lay.value.1);
+        let s = &t.vals[score];
+        let value = (sign[0] * s[0] + sign[1] * s[1]).tanh();
+        Ok(Forward { tape: t, logits, score, sign, value })
+    }
+
+    /// Back-propagates `dlogits` and `dvalue` (gradients of a loss with
+    /// respect to this decision's outputs) into `grad`.
+    fn backward(f: &Forward<'_>, dlogits: &[f32], dvalue: f32, grad: &mut [f32]) {
+        let dpre = dvalue * (1.0 - f.value * f.value);
+        let dscore = vec![dpre * f.sign[0], dpre * f.sign[1]];
+        f.tape.backward(vec![(f.logits, dlogits.to_vec()), (f.score, dscore)], grad);
+    }
+}
+
+// --------------------------------------------------------------- training
+
+/// One substep of a physical decision: its graph and the selected action.
+pub struct SubstepV1<'a> {
+    pub graph: &'a EntityGraphV1,
+    pub selected: usize,
+}
+
+/// One RT1 group with its GAE advantage and value target.
+pub struct GroupV1<'a> {
+    pub substeps: Vec<SubstepV1<'a>>,
+    pub advantage: f32,
+    pub value_target: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LossV1 {
+    pub group_count: usize,
+    pub policy_term: f32,
+    pub value_term: f32,
+    pub loss: f32,
+}
+
+impl EntitiesNetV1 {
+    /// The RT1 GAE loss (S's and net-8's): `(sum_g -A_g * joint_logp_g + c *
+    /// sum_g (v_g - T_g)^2) / G`, `v_g` the group's first substep's value.
+    /// Its gradient is added into `grad`. Training forwards use leaf dropout.
+    pub fn gae_loss_gradient(
+        &self,
+        groups: &[GroupV1<'_>],
+        value_coefficient: f32,
+        rng: &mut RngV1,
+        grad: &mut [f32],
+    ) -> Result<LossV1, String> {
+        self.gae_loss_gradient_scaled(groups, groups.len(), value_coefficient, rng, grad)
+    }
+
+    /// [`Self::gae_loss_gradient`] of a part of a batch of `batch` groups:
+    /// every term is divided by `batch`, so the parts' gradients and terms
+    /// add up to the whole batch's.
+    pub fn gae_loss_gradient_scaled(
+        &self,
+        groups: &[GroupV1<'_>],
+        batch: usize,
+        value_coefficient: f32,
+        rng: &mut RngV1,
+        grad: &mut [f32],
+    ) -> Result<LossV1, String> {
+        if groups.is_empty() || batch < groups.len() {
+            return Err("entities update has no groups".into());
+        }
+        let count = batch as f32;
+        let (mut policy_sum, mut value_sum) = (0.0f32, 0.0f32);
+        for (gi, group) in groups.iter().enumerate() {
+            if group.substeps.is_empty() || !group.advantage.is_finite() || !group.value_target.is_finite() {
+                return Err(format!("entities group {gi} is empty or has a non-finite target"));
+            }
+            let d_joint = -group.advantage / count;
+            for (si, sub) in group.substeps.iter().enumerate() {
+                let f = self.forward(sub.graph, Some(&mut *rng))?;
+                let logits = &f.tape.vals[f.logits];
+                if sub.selected >= logits.len() {
+                    return Err(format!("entities group {gi} substep {si}: selected out of range"));
+                }
+                let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = m + logits.iter().map(|l| (l - m).exp()).sum::<f32>().ln();
+                policy_sum += -group.advantage * (logits[sub.selected] - lse);
+                let dlogits: Vec<f32> = logits
+                    .iter()
+                    .enumerate()
+                    .map(|(a, l)| d_joint * ((a == sub.selected) as u8 as f32 - (l - lse).exp()))
+                    .collect();
+                let dvalue = if si == 0 {
+                    let err = f.value - group.value_target;
+                    value_sum += err * err;
+                    value_coefficient * 2.0 * err / count
+                } else {
+                    0.0
+                };
+                Self::backward(&f, &dlogits, dvalue, grad);
+            }
+        }
+        let (policy_term, value_term) = (policy_sum / count, value_sum / count);
+        Ok(LossV1 {
+            group_count: batch,
+            policy_term,
+            value_term,
+            loss: policy_term + value_coefficient * value_term,
+        })
+    }
+}
+
+/// The network with Adam's moments (betas 0.9 / 0.999, eps 1e-8, as RT1).
+#[derive(Clone, Debug)]
+pub struct TrainStateV1 {
+    pub model: EntitiesNetV1,
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+    pub step: u64,
+}
+
+impl TrainStateV1 {
+    pub fn fresh(model: EntitiesNetV1) -> Self {
+        let len = model.values.len();
+        Self { model, m: vec![0.0; len], v: vec![0.0; len], step: 0 }
+    }
+
+    pub fn adam_step(&mut self, grad: &[f32], learning_rate: f32) {
+        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+        self.step += 1;
+        let c1 = 1.0 - b1.powi(self.step as i32);
+        let c2 = 1.0 - b2.powi(self.step as i32);
+        for (((w, m), v), g) in self.model.values.iter_mut().zip(&mut self.m).zip(&mut self.v).zip(grad) {
+            *m = b1 * *m + (1.0 - b1) * g;
+            *v = b2 * *v + (1.0 - b2) * g * g;
+            *w -= learning_rate * (*m / c1) / ((*v / c2).sqrt() + eps);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny() -> ConfigV1 {
+        ConfigV1 {
+            d_model: 8,
+            heads: 2,
+            ffn: 12,
+            passes: 2,
+            global_layers: 2,
+            head_hidden: 6,
+            leaf_vocab: 20,
+            edge_vocab: 6,
+            decision_row: 19,
+            embed_std: 0.5,
+            leaf_dropout: 0.0,
+        }
+    }
+
+    /// ROOT, two players, a permanent with an ability, a card in hand, a
+    /// stack object targeting the permanent; leaves under each.
+    fn graph() -> EntityGraphV1 {
+        let mut g = EntityGraphV1::default();
+        let node = |g: &mut EntityGraphV1, t: u8, row: u32, value: f32| {
+            g.node_type.push(t);
+            g.leaf_row.push(row);
+            g.leaf_value.push(value);
+            (g.node_type.len() - 1) as u32
+        };
+        let root = node(&mut g, ROOT, 0, 0.0);
+        let me = node(&mut g, PLAYER, 0, 0.0);
+        let you = node(&mut g, PLAYER, 0, 0.0);
+        let perm = node(&mut g, PERMANENT, 0, 0.0);
+        let abil = node(&mut g, ABILITY, 0, 0.0);
+        let card = node(&mut g, CARD, 0, 0.0);
+        let spell = node(&mut g, STACK_OBJECT, 0, 0.0);
+        let pass = node(&mut g, ABILITY, 0, 0.0);
+        let leaves = [
+            (root, 1, 0.3, EDGE_NONE),
+            (me, 19, 0.0, EDGE_NONE),
+            (me, 2, 1.0, EDGE_NONE),
+            (you, 2, 0.6, EDGE_NONE),
+            (perm, 3, 0.0, EDGE_NAME),
+            (perm, 4, 1.0, EDGE_NONE),
+            (abil, 5, 2.0, EDGE_NONE),
+            (card, 6, 0.0, EDGE_NAME),
+            (spell, 7, 0.0, EDGE_NAME),
+            (pass, 8, 0.0, EDGE_NONE),
+        ];
+        for (parent, row, value, label) in leaves {
+            let leaf = node(&mut g, LEAF, row, value);
+            g.edges.push((leaf, parent, label));
+        }
+        g.edges.push((abil, perm, EDGE_NONE));
+        g.edges.push((pass, me, EDGE_NONE));
+        g.edges.push((perm, spell, 3));
+        g.candidates = vec![pass, abil, card];
+        g
+    }
+
+    fn loss(net: &EntitiesNetV1, g: &EntityGraphV1) -> f32 {
+        let group = GroupV1 { substeps: vec![SubstepV1 { graph: g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
+        let mut sink = vec![0.0; net.values.len()];
+        net.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut sink).unwrap().loss
+    }
+
+    #[test]
+    fn gradient_matches_finite_differences() {
+        let net = EntitiesNetV1::init(tiny(), 7);
+        let g = graph();
+        let group = GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
+        let mut grad = vec![0.0; net.values.len()];
+        net.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut grad).unwrap();
+        let mut rng = RngV1::new(3);
+        let (mut checked, mut worst) = (0, 0.0f32);
+        for _ in 0..4000 {
+            let i = (rng.next_u64() % net.values.len() as u64) as usize;
+            let mut plus = net.clone();
+            plus.values[i] += 1e-2;
+            let mut minus = net.clone();
+            minus.values[i] -= 1e-2;
+            let numeric = (loss(&plus, &g) - loss(&minus, &g)) / 2e-2;
+            if numeric.abs() < 1e-3 && grad[i].abs() < 1e-3 {
+                continue;
+            }
+            let rel = (numeric - grad[i]).abs() / (numeric.abs().max(grad[i].abs()) + 1e-3);
+            worst = worst.max(rel);
+            checked += 1;
+        }
+        assert!(checked > 200, "only {checked} parameters had a gradient");
+        assert!(worst < 0.05, "worst relative error {worst}");
+    }
+
+    #[test]
+    fn value_is_antisymmetric_in_the_deciding_player() {
+        let net = EntitiesNetV1::init(tiny(), 9);
+        let g = graph();
+        let mut swapped = g.clone();
+        // Move the IsDecisionPlayer leaf from player 1 to player 2.
+        let leaf = swapped.edges.iter().position(|&(c, _, _)| swapped.leaf_row[c as usize] == 19).unwrap();
+        swapped.edges[leaf].1 = 2;
+        let (a, b) = (net.score(&g).unwrap(), net.score(&swapped).unwrap());
+        assert_eq!(a.logits.len(), 3);
+        assert!(a.value.abs() < 1.0 && (a.value - b.value).abs() > 0.0);
+    }
+
+    #[test]
+    fn adam_reduces_the_loss() {
+        let mut state = TrainStateV1::fresh(EntitiesNetV1::init(tiny(), 11));
+        let g = graph();
+        let before = loss(&state.model, &g);
+        for _ in 0..50 {
+            let group =
+                GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
+            let mut grad = vec![0.0; state.model.values.len()];
+            state.model.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut grad).unwrap();
+            state.adam_step(&grad, 1e-2);
+        }
+        assert!(loss(&state.model, &g) < before);
+    }
+
+    #[test]
+    fn p2_shape_has_about_the_recipes_size() {
+        let layout = LayoutV1::of(ConfigV1::p2_v1(1500, 32, 0));
+        // 6 types x 2 passes + 2 global blocks of ~132K, embeddings, heads.
+        assert!((1_500_000..3_000_000).contains(&layout.len()), "{}", layout.len());
+    }
+}

@@ -460,6 +460,7 @@ pub(crate) fn fixture_files_v1(
         checkpoint: None,
         s_learner: None,
         w_learner: None,
+        e_learner: None,
         feature_transfer: FrozenPlayObservationTransferV3 {
             expected_feature_contract_digest: identity.feature_contract_digest.into(),
             expected_feature_encoding_digest: identity.feature_encoding_digest.into(),
@@ -587,6 +588,7 @@ mod tests {
             checkpoint: None,
             s_learner: None,
             w_learner: None,
+            e_learner: None,
             feature_transfer: FrozenPlayObservationTransferV3 {
                 expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V3.into(),
                 expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V3.into(),
