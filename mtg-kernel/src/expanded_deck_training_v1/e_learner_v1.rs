@@ -582,26 +582,40 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     Ok(result)
 }
 
+/// The comparison's two fresh starting sources under `root`: a synthetic
+/// FlatV4 net-8 (the runner-fixed init, the fixed opponent and the entities
+/// learner's shell) and the P2-1 entities net (PyTorch's init, `seed`) on
+/// that shell.
+pub fn fresh_sources_v1(
+    root: &std::path::Path,
+    seed: u64,
+) -> Result<(ExpandedModelSourceV1, ExpandedModelSourceV1), String> {
+    fs::create_dir_all(root).map_err(err)?;
+    let root = root.canonicalize().map_err(err)?;
+    let shell = super::s_update_fixture_v1::net8_source_v1(&root)?;
+    let bytes = initial_e_state_v1(seed);
+    let path = root.join("entities-initial.bin");
+    fs::write(&path, &bytes).map_err(err)?;
+    let entities = ExpandedModelSourceV1 {
+        e_learner: Some(Box::new(ELearnerSourceV1 {
+            schema: E_LEARNER_SOURCE_SCHEMA_V1.into(),
+            initial: PinnedFileV1 { path, sha256: super::sha(&bytes) },
+        })),
+        ..shell.clone()
+    };
+    load_inference_v1(&entities)?;
+    Ok((shell, entities))
+}
+
 /// The engineering smoke run: a fresh lineage under `root` (a synthetic
 /// FlatV4 net-8 shell and the P2-1 entities net) collects one game against
 /// itself and one against net-8 (Affinity vs Terror), updates, resumes from
 /// the checkpoint, `rounds` times. Returns each update's receipt.
 pub fn smoke_v1(root: &std::path::Path, rounds: u64) -> Result<Vec<Value>, String> {
     use super::s_update_fixture_v1 as fixture;
-    use super::{execute_v1, sha, CheckpointRecordFormatV1, ExpandedTrainingCommandV1, UpdateBackwardExecutionV1};
-    fs::create_dir_all(root).map_err(err)?;
+    use super::{execute_v1, CheckpointRecordFormatV1, ExpandedTrainingCommandV1, UpdateBackwardExecutionV1};
+    let (shell, source) = fresh_sources_v1(root, 1)?;
     let root = root.canonicalize().map_err(err)?;
-    let shell = fixture::net8_source_v1(&root)?;
-    let bytes = initial_e_state_v1(1);
-    let path = root.join("e0.bin");
-    fs::write(&path, &bytes).map_err(err)?;
-    let source = ExpandedModelSourceV1 {
-        e_learner: Some(Box::new(ELearnerSourceV1 {
-            schema: E_LEARNER_SOURCE_SCHEMA_V1.into(),
-            initial: PinnedFileV1 { path, sha256: sha(&bytes) },
-        })),
-        ..shell.clone()
-    };
     let (_, identity) = load_inference_v1(&source)?;
     ensure(identity.adam_step == 0, "a fresh lineage starts at step 0")?;
     let mut current = source.clone();

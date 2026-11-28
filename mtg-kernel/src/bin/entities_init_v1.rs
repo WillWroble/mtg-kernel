@@ -1,6 +1,9 @@
 //! The entities learner's tools:
 //! - `entities_init_v1 init OUT SEED`: a fresh train-state container (the
 //!   P2-1 recipe, PyTorch's init, zero Adam moments);
+//! - `entities_init_v1 sources ROOT SEED`: the comparison's two fresh
+//!   sources (`e_learner_v1::fresh_sources_v1`) as JSON
+//!   `{"net8": source, "entities": source}`;
 //! - `entities_init_v1 smoke ROOT ROUNDS`: the engineering smoke run
 //!   (`e_learner_v1::smoke_v1`), printing each update's receipt.
 
@@ -15,13 +18,18 @@ fn main() {
             .parse::<u64>()
             .map_err(|e| e.to_string())
             .and_then(|seed| std::fs::write(out, e_learner_v1::initial_e_state_v1(seed)).map_err(|e| e.to_string())),
+        ["sources", root, seed] => seed.parse::<u64>().map_err(|e| e.to_string()).and_then(|seed| {
+            let (net8, entities) = e_learner_v1::fresh_sources_v1(std::path::Path::new(root), seed)?;
+            println!("{}", serde_json::json!({"net8": net8, "entities": entities}));
+            Ok(())
+        }),
         ["smoke", root, rounds] => rounds.parse::<u64>().map_err(|e| e.to_string()).and_then(|rounds| {
             for receipt in e_learner_v1::smoke_v1(std::path::Path::new(root), rounds)? {
                 println!("{receipt}");
             }
             Ok(())
         }),
-        _ => Err("usage: entities_init_v1 init OUT SEED | smoke ROOT ROUNDS".into()),
+        _ => Err("usage: entities_init_v1 init OUT SEED | sources ROOT SEED | smoke ROOT ROUNDS".into()),
     };
     if let Err(error) = result {
         eprintln!("{error}");
