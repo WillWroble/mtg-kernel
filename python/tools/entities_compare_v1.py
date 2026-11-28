@@ -19,11 +19,18 @@ CLI:
       --workers W --binary PATH [--max-new-iterations K]
   (``--max-new-iterations`` is passed to the native driver and stops after
   the first unfinished block: a bounded check of the configs.)
+  eval --sources SOURCES.json --blocks N --root DIR --workers W --binary PATH
+      The entities arm's block-N checkpoint against the net-8 arm's on the
+      baseline's panel (``panel_cases``: every ordered deck pair, 12 dev
+      seeds, both seats; 1,944 games), collected by
+      ``expanded_deck_training_v1`` (PATH). Prints the entities win rate
+      overall and per deck with 95% intervals; a draw counts half.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -77,6 +84,44 @@ def run(args: argparse.Namespace) -> None:
         print(json.dumps({"arm": args.arm, "block": block, "final_checkpoint": source["checkpoint"]}), flush=True)
 
 
+def arm_source(sources: dict, arm: str, root: Path, blocks: int) -> dict:
+    return {**sources[arm], "checkpoint": final_checkpoint(root.resolve() / arm / f"block-{blocks:02d}")}
+
+
+def win_rate(scores: list[float]) -> dict:
+    n = len(scores)
+    p = sum(scores) / n
+    half = 1.96 * math.sqrt(p * (1 - p) / n)
+    return {"games": n, "win_rate": round(p, 4), "ci95": [round(p - half, 4), round(p + half, 4)]}
+
+
+def evaluate(args: argparse.Namespace) -> None:
+    sources = json.loads(args.sources.read_text(encoding="utf-8"))
+    learner = arm_source(sources, "entities", args.root, args.blocks)
+    opponent = arm_source(sources, "net8", args.root, args.blocks)
+    root = args.root.resolve() / f"eval-block-{args.blocks:02d}"
+    root.mkdir(parents=True, exist_ok=True)
+    decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
+    scores, by_deck = [], {}
+    for seat in (0, 1):  # a collection holds at most 1,024 episodes
+        out = root / f"seat-{seat}"
+        if not out.exists():
+            config = ndb.panel_config("h2h", learner, opponent, decks, str(out), args.workers, learner_seat=seat)
+            path = root / f"seat-{seat}.config.json"
+            path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
+            subprocess.run([str(args.binary), str(path)], check=True)
+        for episode_path in sorted(out.glob("episode-*.json")):
+            trajectory = json.loads(episode_path.read_text(encoding="utf-8"))
+            terminal, episode = trajectory["terminal"], trajectory["episode"]
+            reward = terminal["terminal_reward"][episode["learner_seat"]]
+            score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5
+            scores.append(score)
+            deck = ndb.DECK_NAMES[int(episode["id"].split("-o")[1].split("-")[0])]
+            by_deck.setdefault(deck, []).append(score)
+    print(json.dumps({"entities_vs_net8": win_rate(scores),
+                      "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}, indent=1))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="op", required=True)
@@ -88,7 +133,14 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--workers", type=int, required=True)
     run_parser.add_argument("--binary", type=Path, required=True)
     run_parser.add_argument("--max-new-iterations", type=int)
-    run(parser.parse_args(argv))
+    eval_parser = sub.add_parser("eval")
+    eval_parser.add_argument("--sources", type=Path, required=True)
+    eval_parser.add_argument("--blocks", type=int, required=True)
+    eval_parser.add_argument("--root", type=Path, required=True)
+    eval_parser.add_argument("--workers", type=int, required=True)
+    eval_parser.add_argument("--binary", type=Path, required=True)
+    args = parser.parse_args(argv)
+    (run if args.op == "run" else evaluate)(args)
     return 0
 
 
