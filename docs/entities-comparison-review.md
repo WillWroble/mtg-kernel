@@ -52,14 +52,20 @@ Fix `894ba47e2`: before collecting an unfinished block, `run` reads its existing
 
 Confirmed in source that `894ba47e2` checks the complete seat ID list before atomic report publication, sets aside incompatible unfinished configs, and wraps the inner workflow in a deadline. A fresh stubbed shell check confirmed zero seconds exits 2. The implementer's regression results above cover the original cases.
 
-### Open · High · Bootstrap can leave a billed pod running
+### Fixed · High · Bootstrap can leave a billed pod running
 
 The new pod entry point installs Rust and clones, fetches and checks out the repository before the inner launcher arms its deadline and exit trap. A failed fetch (for example an unavailable commit) exits without attempting to stop the pod. A stalled install or clone can consume the whole lease before the timer starts. Arm the stop guard and one absolute deadline at pod entry, then pass the remaining budget into the launcher. With a fake stop command, test a failed fetch and a stalled setup step. [Bootstrap](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/scripts/experiments/entities_compare_v1_pod.sh#L17-L29)
 
-### Open · High · Failed pod shutdown is silently reported as successful
+Fix `9eb5d5f50`: the bootstrap sources the shared stop routine and arms its EXIT trap and one absolute deadline before any setup; install, clone, fetch and checkout run under `timeout` with `set -euo pipefail` inside; the launcher gets the remaining budget, and a budget that is not positive is refused. Optional `GRACE` waits before stopping a failed pod, so its log can be read. Check, with stub `curl`, `git`, `cargo` and a logging `runpodctl`: a failed fetch (git exit 128): exit 128, one stop; the same with `GRACE=2`: the grace notice logged, then one stop; a stalled fetch under a 3.6 s budget: exit 124 after 3 s, no surviving processes, one stop; budget 0: exit 2, one stop. Result: as expected. The stub check first passed vacuously (the stub never matched `git -C … fetch`) and exposed that `setup` ignored a failed fetch, fixed by the `set -e` above.
+
+### Fixed · High · Failed pod shutdown is silently reported as successful
 
 With stubbed commands returning 1 from runpodctl and 22 from curl, the real `stop_pod` returned 0. The API fallback also accepts an HTTP 200 response carrying GraphQL errors. Bound the stop attempts, validate the returned pod ID, and surface an explicit shutdown failure in the log and launcher status when both methods fail. Test rejected requests and a 200 response containing only errors. [Stop routine](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/scripts/experiments/entities_compare_v1.sh#L17-L29)
 
-### Open · Medium · Evaluation can reuse a complete seat from a different checkpoint
+Fix `9eb5d5f50`: `scripts/experiments/runpod_stop_v1.sh` (shared by launcher and bootstrap) makes three rounds of `runpodctl` and the API, each under a 60 s timeout, and succeeds only when `runpodctl` exits 0 or the response contains `"podStop":{"id":"<this pod>"}`; otherwise it logs `SHUTDOWN FAILED` and returns 1, and the launcher's and bootstrap's exit traps turn a successful run into status 3. Check: runpodctl 1 with curl 22, and runpodctl 1 with a 200 response carrying only GraphQL errors: `SHUTDOWN FAILED`, status 1; runpodctl 1 with a response naming the pod: 0; runpodctl 0: 0. Result: as expected.
+
+### Fixed · Medium · Evaluation can reuse a complete seat from a different checkpoint
 
 On a rerun, seat validation compares episode IDs. These IDs are the same across checkpoint pairs. Reusing an evaluation directory after replacing a training checkpoint can therefore score old games, or combine one old seat with one newly collected seat. Validate the saved collection's learner and opponent pins against the requested pair before reuse. Test two distinct checkpoint pairs with identical panel IDs and verify both reported seats belong to the second pair. [Seat reuse](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/python/tools/entities_compare_v1.py#L123-L139)
+
+Fix `9eb5d5f50`: a complete seat is reused only if its receipt's `source` equals the requested learner and every game's `episode.opponent` equals the requested opponent (both recorded by real collections, checked on a local smoke collection); otherwise it is set aside (`.other-pair-K`) and collected again, and the final validation repeats the check. Check, stub collector recording both: evaluate pair A, replace both arms' final checkpoints with pair B (same panel ids), evaluate again: both seats set aside, and both reported seats' learner and opponents are pair B's. Result: as expected.
