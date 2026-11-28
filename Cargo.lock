@@ -2960,6 +2960,7 @@ dependencies = [
  "cudarc",
  "flate2",
  "libm",
+ "matrixmultiply",
  "mimalloc",
  "semver",
  "serde",
