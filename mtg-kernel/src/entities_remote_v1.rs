@@ -1,6 +1,9 @@
 //! The client of the entities GPU server (`python/tools/entities_gpu_v1/
-//! server.py`): with `MTG_ENTITIES_SERVER=PATH`, the entities net scores and
-//! trains there, batched on the GPU, instead of in `entities_net_v1`.
+//! server.py`): with `MTG_ENTITIES_SERVER=PATH`, the entities net trains
+//! there, batched on the GPU, instead of in `entities_net_v1`; with
+//! `MTG_ENTITIES_REMOTE_SCORE=1` as well, it also scores there. Scoring stays
+//! local by default: collection runs one game per update group (10), so the
+//! server's batches are at most that, and the cached CPU forward is faster.
 //!
 //! The train-state container stays the source of truth: `load` hands the
 //! server a container (only if it does not hold that state), `score` names
@@ -20,6 +23,11 @@ use std::os::unix::net::UnixStream;
 /// The server's socket, if one is configured.
 pub(crate) fn server_v1() -> Option<String> {
     std::env::var("MTG_ENTITIES_SERVER").ok().filter(|path| !path.is_empty())
+}
+
+/// Whether scoring also goes to the server.
+pub(crate) fn remote_scoring_v1() -> bool {
+    server_v1().is_some() && std::env::var("MTG_ENTITIES_REMOTE_SCORE").is_ok_and(|v| v == "1")
 }
 
 thread_local! {

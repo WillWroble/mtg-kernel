@@ -269,7 +269,7 @@ pub(super) fn load_e_v1(
     )?;
     let mut model = state.model.clone();
     #[cfg(unix)]
-    if crate::entities_remote_v1::server_v1().is_some() {
+    if crate::entities_remote_v1::remote_scoring_v1() {
         crate::entities_remote_v1::load_v1(&state_sha256, &encode_e_state_v1(&state))?;
         model.remote_state = Some(state_sha256.clone());
     }

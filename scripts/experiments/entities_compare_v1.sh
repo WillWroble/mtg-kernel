@@ -15,7 +15,7 @@
 #
 # ARMS (default "net8 entities") picks the arms this pod trains; a pod with
 # one arm gives it every CPU and skips the evaluation, which needs both.
-# ENTITIES_GPU=1 runs the entities net on the GPU server
+# ENTITIES_GPU=1 trains the entities net on the GPU server
 # (python/tools/entities_gpu_v1/server.py, log in ROOT/server.log), started
 # here under the same deadline.
 set -euo pipefail
