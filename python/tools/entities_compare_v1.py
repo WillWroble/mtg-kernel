@@ -102,11 +102,15 @@ def run(args: argparse.Namespace) -> None:
         native = root / f"block-{block:02d}"
         if not (native / "completion.json").exists():
             path = root / f"block-{block:02d}.config.json"
-            # A config from before the entities update stopped replaying asks
-            # for prepared updates, which it refuses: that unfinished block
-            # restarts from its starting checkpoint with a fresh config.
-            if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("preparation_workers", 1) != 1:
-                print(json.dumps({"arm": args.arm, "block": block, "restart": "prepared-update config"}), flush=True)
+            # An unfinished block whose config this run cannot resume restarts
+            # from its starting checkpoint with a fresh config: one asking for
+            # prepared updates (refused since the entities update stopped
+            # replaying), or one with another worker count (the native driver
+            # binds it on resume).
+            old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+            if old is not None and (old.get("preparation_workers", 1) != 1
+                                    or old.get("collection_workers", 1) != args.workers):
+                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config"}), flush=True)
                 set_aside(path, "stale")
                 if native.exists():
                     set_aside(native, "stale")
