@@ -74,18 +74,26 @@ Fix `9eb5d5f50`: a complete seat is reused only if its receipt's `source` equals
 
 Source inspection confirms that seat reuse now checks both model sources and that the installed shutdown helper reports exhausted stop attempts. The bootstrap puts checkout under a timer, but two paths still leave the pod unprotected. The shell checks below used no live pod. The GPU finding is from source inspection.
 
-### Open · High · Failure to download the shutdown helper leaves the pod running
+### Fixed · High · Failure to download the shutdown helper leaves the pod running
 
 The bootstrap sources a curl process substitution before installing the exit trap. Bash returned success for `source <(exit 22)` and left the function undefined. A failed helper download can therefore allow setup to proceed and leave the trap unable to stop the pod. Provide a shutdown path in the bootstrap itself before network access. Test a failed helper download and assert that setup is skipped and the fallback stop is attempted. [Bootstrap lines 25–38](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1_pod.sh#L25-L38)
 
-### Open · High · Zero remaining seconds disables the setup deadline
+Fix `416f90417`: the bootstrap defines a minimal `stop_pod` (runpodctl, bounded to 60 s) and installs the exit trap before any network access, then fetches the full helper into a variable (`helper=$(curl ...)`, which fails under `set -e`) and evals it. Check, bootstrap with stub `runpodctl` and `git` recording calls: a commit whose helper URL returns 404 exits 22, makes no `git` call, and calls `runpodctl stop pod`. Result: as expected.
+
+### Fixed · High · Zero remaining seconds disables the setup deadline
 
 The bootstrap rounds the absolute deadline to integer seconds and passes the remainder directly to GNU timeout. A positive subsecond budget such as 0.0001 hours can produce zero remaining seconds. A shell check confirmed that a child sleep runs to completion under `timeout 0s`. Capture the remaining seconds once and require a positive value before spawning setup. Test that setup never starts and the exit trap runs when rounding consumes the budget. [Bootstrap lines 39–58](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1_pod.sh#L39-L58)
 
-### Open · High · Failed GPU checkpoint publication can advance Adam twice on retry
+Fix `416f90417`: the remaining seconds are captured once, and setup starts only if they are positive; otherwise the bootstrap exits 2 through the trap. Check, same stubs: `MAX_HOURS=0.0001` logs `no time left for setup`, exits 2, makes no `git` call, and calls `runpodctl stop pod`. Result: as expected.
+
+### Fixed · High · Failed GPU checkpoint publication can advance Adam twice on retry
 
 The server mutates the cached input model and optimizer before writing and renaming the next checkpoint. If the volume fills or rename fails, the original SHA still points to advanced weights and moments. A retry against that SHA can silently take a second step. Evict the input state on any failure after mutation or train a private copy and install it after publication. Inject a write failure after the optimizer step, reload the original container, and compare the retry with one clean update. [Server update lines 218–230](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/python/tools/entities_gpu_v1/server.py#L218-L230)
 
-### Open · Medium · The launcher leaves the GPU server running after training
+Fix `416f90417`: `train` runs the update under the model lock and, on any failure, drops the input state, so a retry must reload the named container. Check, `server_check.py` (CPU): a train whose output directory does not exist returns an error and the state is no longer held; after reloading, the retry writes step 1, and its parameters and moments match a separate clean update from the same container. Result: all checks pass; against the old server both new checks fail.
+
+### Fixed · Medium · The launcher leaves the GPU server running after training
 
 The workflow backgrounds the server without retaining its PID or installing cleanup. On normal completion or an arm failure, a retained pod or local machine can keep the process and its GPU allocations. A rerun unlinks the old socket before starting another server. Capture the PID and terminate and reap it on workflow exit. Test successful and failed arms with a stub server and confirm the child exits in both cases. [Launcher lines 104–129](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1.sh#L104-L129)
+
+Fix `416f90417`: the workflow keeps the server's PID and its exit trap kills and reaps it, keeping the workflow's status. Check, workflow with stub cargo, server check, server (binds the socket and sleeps) and arm: with the arm exiting 0 and 1, the launcher exits 0 and 1 and no server is left; without the fix one is left. Result: as expected.
