@@ -102,6 +102,11 @@ workflow() {
     fi
 
     if [ "${ENTITIES_GPU:-0}" = 1 ]; then
+        # The server end to end on its device first (against a CPU forward).
+        if ! python3 python/tools/entities_gpu_v1/server_check.py --device cuda > "$ROOT/server_check.log" 2>&1; then
+            echo "the entities GPU server check failed; see $ROOT/server_check.log" >&2
+            return 1
+        fi
         rm -f "$ROOT/entities.sock"
         python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/entities.sock" > "$ROOT/server.log" 2>&1 &
         local _
