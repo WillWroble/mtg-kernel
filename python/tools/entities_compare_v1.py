@@ -32,6 +32,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -97,26 +98,33 @@ def run(args: argparse.Namespace) -> None:
     root = args.root.resolve() / args.arm
     root.mkdir(parents=True, exist_ok=True)
     decks = Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
+    binary = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     source = fresh
     for block in range(1, args.blocks + 1):
         native = root / f"block-{block:02d}"
         if not (native / "completion.json").exists():
             path = root / f"block-{block:02d}.config.json"
-            # An unfinished block whose config this run cannot resume restarts
-            # from its starting checkpoint with a fresh config: one asking for
-            # prepared updates (refused since the entities update stopped
-            # replaying), or one with another worker count (the native driver
-            # binds it on resume).
+            # An unfinished block this run cannot resume restarts from its
+            # starting checkpoint with a fresh config: one asking for prepared
+            # updates (refused since the entities update stopped replaying),
+            # one with another worker count, or one started by another binary
+            # (the native driver binds both on resume).
+            marker = root / f"block-{block:02d}.binary"
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
             if old is not None and (old.get("preparation_workers", 1) != 1
-                                    or old.get("collection_workers", 1) != args.workers):
-                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config"}), flush=True)
+                                    or old.get("collection_workers", 1) != args.workers
+                                    or not marker.exists() or marker.read_text() != binary):
+                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config or binary"}),
+                      flush=True)
+                if marker.exists():
+                    set_aside(marker, "stale")
                 set_aside(path, "stale")
                 if native.exists():
                     set_aside(native, "stale")
             if not path.exists():
                 config = block_config(source, fixed, block, decks, args.workers, native)
                 path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
+                marker.write_text(binary)
             print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
             limit = [] if args.max_new_iterations is None else ["--max-new-iterations", str(args.max_new_iterations)]
             subprocess.run([str(args.binary), str(path), *limit], check=True)
