@@ -120,8 +120,14 @@ def main() -> int:
         new = out.read_bytes()
         load()
         clean = server.read_container(train(Path(tmp) / "clean.bin") and (Path(tmp) / "clean.bin").read_bytes())
-        checks["the retry equals a clean update"] = clean[1] == 1 and all(
-            np.allclose(a, b, rtol=1e-5, atol=1e-7) for a, b in zip(clean[2:], server.read_container(new)[2:]))
+        # One step, not two: each parameter moves at most about lr (Adam's
+        # first step is lr * m / sqrt(v)), and the moments match a clean
+        # update's to float tolerance (on a GPU the gradients are not
+        # bit-reproducible, so near-zero ones can flip a parameter's step).
+        retry = server.read_container(new)
+        checks["the retry equals a clean update"] = (
+            clean[1] == retry[1] == 1 and float(np.abs(retry[2] - net.flat.detach().numpy()).max()) <= 1e-3 * 1.001
+            and all(np.allclose(a, b, rtol=1e-3, atol=1e-9) for a, b in zip(clean[3:], retry[3:])))
         config, step, values, m, v = server.read_container(new)
         checks["train writes the next container, step 1"] = (
             "error" not in trained and step == 1
