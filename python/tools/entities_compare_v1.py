@@ -32,7 +32,6 @@ CLI:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -98,9 +97,9 @@ def run(args: argparse.Namespace) -> None:
     root = args.root.resolve() / args.arm
     root.mkdir(parents=True, exist_ok=True)
     decks = Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-    # The native driver binds its own source on resume, not the binary.
-    driver = Path(__file__).resolve().parents[2] / "mtg-kernel/src/native_expanded_training_run_v1.rs"
-    implementation = hashlib.sha256(driver.read_bytes()).hexdigest()
+    # The native driver's plan binds the commit it was built from on resume.
+    commit = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+                            check=True, capture_output=True, text=True).stdout.strip()
     source = fresh
     for block in range(1, args.blocks + 1):
         native = root / f"block-{block:02d}"
@@ -109,24 +108,21 @@ def run(args: argparse.Namespace) -> None:
             # An unfinished block this run cannot resume restarts from its
             # starting checkpoint with a fresh config: one asking for prepared
             # updates (refused since the entities update stopped replaying),
-            # one with another worker count, or one started by another driver
-            # (the native driver binds both on resume).
-            marker = root / f"block-{block:02d}.implementation"
+            # one with another worker count, or one started from another
+            # commit (the native driver binds both on resume).
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+            plan = native / "run.json"
+            started = json.loads(plan.read_text(encoding="utf-8"))["git_commit"] if plan.exists() else commit
             if old is not None and (old.get("preparation_workers", 1) != 1
-                                    or old.get("collection_workers", 1) != args.workers
-                                    or not marker.exists() or marker.read_text() != implementation):
-                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config or driver"}),
+                                    or old.get("collection_workers", 1) != args.workers or started != commit):
+                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config or commit"}),
                       flush=True)
-                if marker.exists():
-                    set_aside(marker, "stale")
                 set_aside(path, "stale")
                 if native.exists():
                     set_aside(native, "stale")
             if not path.exists():
                 config = block_config(source, fixed, block, decks, args.workers, native)
                 path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
-                marker.write_text(implementation)
             print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
             limit = [] if args.max_new_iterations is None else ["--max-new-iterations", str(args.max_new_iterations)]
             subprocess.run([str(args.binary), str(path), *limit], check=True)
