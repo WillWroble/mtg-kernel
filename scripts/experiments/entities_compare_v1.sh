@@ -12,6 +12,9 @@
 # MAX_HOURS (default 6, must be positive); when it ends, for any reason, the
 # pod is stopped on RunPod (set STOP_POD=0 to keep it running), so a
 # forgotten run cannot keep billing.
+#
+# ARMS (default "net8 entities") picks the arms this pod trains; a pod with
+# one arm gives it every CPU and skips the evaluation, which needs both.
 set -euo pipefail
 
 # Stops this pod on RunPod: runpodctl, else the API with the pod's key.
@@ -44,17 +47,16 @@ run_with_deadline() {
     timeout --kill-after=60 "$duration" "$@"
 }
 
-# Runs `COMMAND... --arm ARM --workers W` for both arms in the background
-# (W from NET8_WORKERS and ENTITIES_WORKERS), each with its log in
-# ROOT/ARM.log, and waits for each. Fails, naming every failed arm, unless
-# both succeed.
+# Runs `COMMAND... --arm ARM --workers W` for each arm in ARMS in the
+# background (W from ARM_WORKERS), each with its log in ROOT/ARM.log, and
+# waits for each. Fails, naming every failed arm, unless all succeed.
 run_arms() {
-    local arms=(net8 entities) workers=("$NET8_WORKERS" "$ENTITIES_WORKERS") pids=() i status failed=0
-    for i in 0 1; do
-        "$@" --arm "${arms[$i]}" --workers "${workers[$i]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
+    local arms=($ARMS) pids=() i status failed=0
+    for i in "${!arms[@]}"; do
+        "$@" --arm "${arms[$i]}" --workers "${ARM_WORKERS[${arms[$i]}]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
         pids+=("$!")
     done
-    for i in 0 1; do
+    for i in "${!arms[@]}"; do
         status=0
         wait "${pids[$i]}" || status=$?
         if [ "$status" != 0 ]; then
@@ -70,8 +72,17 @@ workflow() {
     ROOT=$(realpath -m "$1")
     local blocks=$2 repo
     repo=$(cd "$(dirname "$0")/../.." && pwd)
-    NET8_WORKERS=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
-    ENTITIES_WORKERS=$(( $(nproc) > NET8_WORKERS + 1 ? $(nproc) - NET8_WORKERS : 1 ))
+    ARMS=${ARMS:-net8 entities}
+    declare -gA ARM_WORKERS
+    if [ "$ARMS" = "net8 entities" ]; then
+        ARM_WORKERS[net8]=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
+        ARM_WORKERS[entities]=$(( $(nproc) > ARM_WORKERS[net8] + 1 ? $(nproc) - ARM_WORKERS[net8] : 1 ))
+    elif [ "$ARMS" = net8 ] || [ "$ARMS" = entities ]; then
+        ARM_WORKERS[$ARMS]=$(nproc)
+    else
+        echo "ARMS must be net8, entities, or both, not $ARMS" >&2
+        return 2
+    fi
 
     cd "$repo"
     mkdir -p "$ROOT"
@@ -88,6 +99,7 @@ workflow() {
     run_arms python3 python/tools/entities_compare_v1.py run \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
         --binary target/release/native_expanded_training_run_v1
+    [ "$ARMS" = "net8 entities" ] || return 0
     python3 python/tools/entities_compare_v1.py eval \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
         --workers "$(nproc)" --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval.json"
