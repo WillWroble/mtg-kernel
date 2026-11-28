@@ -566,7 +566,7 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         "adam_step":state.step, "physical_decisions":count,
         "policy_substeps":substeps, "loss":loss,
         "policy_sum":policy_term * count as f32, "value_sum":value_term * count as f32,
-        "checkpoint_readback":true, "numerical_backend":"native-cpu-entities",
+        "checkpoint_readback":true, "numerical_backend":"native-cpu-sequential",
         "loss_identity":GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1,
         "claim":"engineering update only; no playing-strength or production-throughput claim",
         "e_learner":{"architecture":E_ARCHITECTURE_V1, "state":container}});
