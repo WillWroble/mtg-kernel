@@ -413,7 +413,8 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         }
     }
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let episodes = read_trajectory_batch_bounded_v1(&trajectories, workers, max_batch_bytes)?;
+    // The batch reader accepts at most 32 workers; the gradient uses every core.
+    let episodes = read_trajectory_batch_bounded_v1(&trajectories, workers.min(32), max_batch_bytes)?;
     let mut ids = BTreeSet::new();
     for episode in &episodes {
         validate_trajectory(episode)?;
