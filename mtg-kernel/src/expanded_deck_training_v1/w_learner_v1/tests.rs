@@ -469,6 +469,7 @@ fn a_source_with_both_s_and_wide_learners_is_refused_by_every_loader() {
             schema: W_LEARNER_SOURCE_SCHEMA_V1.into(),
             initial: pin,
         })),
+        e_learner: None,
     };
     for refused in [
         super::super::load_expanded_inference_any_math_v1(&mixed)
