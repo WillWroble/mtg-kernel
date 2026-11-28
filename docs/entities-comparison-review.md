@@ -23,3 +23,5 @@ Fix `f4a3e5844`: each group draws from its own stream, seeded by the Adam step a
 The two Rust findings come from source inspection. Runtime regression checks and end-to-end training remain outstanding.
 
 End to end (kernel build at the fixes plus `entities_init_v1 smoke` and the arm checks; prepared updates also needed their preparation telemetry in the receipt, fixed after `f4a3e5844`): the smoke run (two collect-update-resume rounds) passes, and each arm completes two iterations of its real nine-deck block-1 config through `native_expanded_training_run_v1` with 2 workers, so the per-group dropout runs across a split batch. The launcher check was repeated after the arms got separate worker counts (net-8 2, entities the rest), with the same results.
+
+Later changes the findings' checks predate (each rechecked by the smoke run and two real iterations per arm, losses unchanged): training forwards pack 16 groups' graphs into one batch, Linears use `matrixmultiply`'s sgemm, and the entities update reads its saved learner rows instead of replaying them, so both arms run serial updates (preparation workers 1) and the entities gradient uses every core.

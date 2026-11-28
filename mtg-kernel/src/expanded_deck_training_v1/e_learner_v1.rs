@@ -394,7 +394,6 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
             "entities continuation must keep the lineage's gamma and lambda",
         )?;
     }
-    let learner = ExpandedSeatBehaviorV1 { source: source.clone(), identity: e_identity_v1(&source, &loaded) };
     let LoadedEV1 { policy, mut state, state_sha256: before, .. } = loaded;
     let mut hashes = BTreeSet::new();
     let mut total_bytes = 0u64;

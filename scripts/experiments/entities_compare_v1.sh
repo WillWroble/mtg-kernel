@@ -4,8 +4,8 @@
 #   scripts/experiments/entities_compare_v1.sh ROOT BLOCKS [MAX_HOURS]
 #
 # Builds the binaries, writes both arms' fresh sources once, trains both
-# arms concurrently for BLOCKS blocks of 1,620 games (net-8 on 2 workers: it
-# costs about a fortieth of the entities net per update; entities on the rest),
+# arms concurrently for BLOCKS blocks of 1,620 games (an entities iteration
+# costs about five net-8 iterations, so net-8 gets a fifth of the CPUs),
 # then, only if both arms finished, plays the final checkpoints against each
 # other (ROOT/eval.json). Rerunning resumes. Everything stops after MAX_HOURS
 # (default 6); on RunPod the pod is then stopped (set STOP_POD=0 to keep it
@@ -45,8 +45,8 @@ main() {
     ROOT=$(realpath -m "$1")
     local blocks=$2 hours=${3:-6} repo
     repo=$(cd "$(dirname "$0")/../.." && pwd)
-    NET8_WORKERS=2
-    ENTITIES_WORKERS=$(( $(nproc) > 3 ? $(nproc) - 2 : 1 ))
+    NET8_WORKERS=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
+    ENTITIES_WORKERS=$(( $(nproc) > NET8_WORKERS + 1 ? $(nproc) - NET8_WORKERS : 1 ))
     DEADLINE=$(( $(date +%s) + hours * 3600 ))
     trap stop_pod EXIT
 
