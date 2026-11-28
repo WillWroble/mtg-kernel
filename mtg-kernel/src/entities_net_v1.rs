@@ -712,7 +712,25 @@ fn next_id() -> u64 {
 /// value bits, edge label).
 type LeafKey = (u16, u32, u32, u16);
 /// Entries kept per thread and network before the cache starts over.
-const LEAF_CACHE_CAPACITY: usize = 1 << 18;
+static LEAF_CACHE_CAPACITY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 18);
+
+/// The distinct `keys` a cache `map` must compute: its misses, or, when they
+/// would overflow `capacity`, every key after clearing the map (a clear
+/// drops this decision's hits too).
+fn keys_to_fill(map: &mut HashMap<LeafKey, Box<[f32]>>, keys: &[LeafKey], capacity: usize) -> Vec<LeafKey> {
+    let distinct = |keys: &mut Vec<LeafKey>| {
+        keys.sort_unstable();
+        keys.dedup();
+    };
+    let mut missing: Vec<LeafKey> = keys.iter().copied().filter(|x| !map.contains_key(x)).collect();
+    distinct(&mut missing);
+    if map.len() + missing.len() > capacity {
+        map.clear();
+        missing = keys.to_vec();
+        distinct(&mut missing);
+    }
+    missing
+}
 
 thread_local! {
     /// Per thread, per network id: cached `[k, v]` rows of leaf tokens. Holds
@@ -885,13 +903,10 @@ impl EntitiesNetV1 {
                 all.push((self.id, HashMap::new()));
             }
             let map = &mut all.iter_mut().find(|(m, _)| *m == self.id).unwrap().1;
-            let mut missing: Vec<LeafKey> = leaves.iter().map(key).filter(|x| !map.contains_key(x)).collect();
-            missing.sort_unstable();
-            missing.dedup();
+            let keys: Vec<LeafKey> = leaves.iter().map(key).collect();
+            let capacity = LEAF_CACHE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed);
+            let missing = keys_to_fill(map, &keys, capacity);
             if !missing.is_empty() {
-                if map.len() + missing.len() > LEAF_CACHE_CAPACITY {
-                    map.clear();
-                }
                 let (m, mk, mv) = self.leaf_tape(b, &missing);
                 for (j, x) in missing.iter().enumerate() {
                     let mut row = m.vals[mk][j * d..(j + 1) * d].to_vec();
@@ -1121,28 +1136,32 @@ impl EntitiesNetV1 {
     /// The RT1 GAE loss (S's and net-8's): `(sum_g -A_g * joint_logp_g + c *
     /// sum_g (v_g - T_g)^2) / G`, `v_g` the group's first substep's value.
     /// Its gradient is added into `grad`. Training forwards use leaf dropout.
+    /// Leaf dropout draws from a stream per group: `seed` and the group's
+    /// ordinal in the batch.
     pub fn gae_loss_gradient(
         &self,
         groups: &[GroupV1<'_>],
         value_coefficient: f32,
-        rng: &mut RngV1,
+        seed: u64,
         grad: &mut [f32],
     ) -> Result<LossV1, String> {
-        self.gae_loss_gradient_scaled(groups, groups.len(), value_coefficient, rng, grad)
+        self.gae_loss_gradient_scaled(groups, 0, groups.len(), value_coefficient, seed, grad)
     }
 
-    /// [`Self::gae_loss_gradient`] of a part of a batch of `batch` groups:
-    /// every term is divided by `batch`, so the parts' gradients and terms
-    /// add up to the whole batch's.
+    /// [`Self::gae_loss_gradient`] of a part of a batch of `batch` groups
+    /// starting at ordinal `first`: every term is divided by `batch`, and each
+    /// group's dropout stream is its batch ordinal's, so however a batch is
+    /// split the parts add up to the whole batch's terms and gradient.
     pub fn gae_loss_gradient_scaled(
         &self,
         groups: &[GroupV1<'_>],
+        first: usize,
         batch: usize,
         value_coefficient: f32,
-        rng: &mut RngV1,
+        seed: u64,
         grad: &mut [f32],
     ) -> Result<LossV1, String> {
-        if groups.is_empty() || batch < groups.len() {
+        if groups.is_empty() || batch < first + groups.len() {
             return Err("entities update has no groups".into());
         }
         let count = batch as f32;
@@ -1153,8 +1172,9 @@ impl EntitiesNetV1 {
                 return Err(format!("entities group {gi} is empty or has a non-finite target"));
             }
             let d_joint = -group.advantage / count;
+            let mut rng = RngV1::new(seed ^ RngV1::new((first + gi) as u64).next_u64());
             for (si, sub) in group.substeps.iter().enumerate() {
-                let f = self.forward(sub.graph, Some(&mut *rng), Some(&mut leaves))?;
+                let f = self.forward(sub.graph, Some(&mut rng), Some(&mut leaves))?;
                 let logits = &f.tape.vals[f.logits];
                 if sub.selected >= logits.len() {
                     return Err(format!("entities group {gi} substep {si}: selected out of range"));
@@ -1281,7 +1301,7 @@ mod tests {
     fn loss(net: &EntitiesNetV1, g: &EntityGraphV1) -> f32 {
         let group = GroupV1 { substeps: vec![SubstepV1 { graph: g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
         let mut sink = vec![0.0; net.values.len()];
-        net.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut sink).unwrap().loss
+        net.gae_loss_gradient(&[group], 0.5, 1, &mut sink).unwrap().loss
     }
 
     #[test]
@@ -1290,7 +1310,7 @@ mod tests {
         let g = graph();
         let group = GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
         let mut grad = vec![0.0; net.values.len()];
-        net.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut grad).unwrap();
+        net.gae_loss_gradient(&[group], 0.5, 1, &mut grad).unwrap();
         let mut rng = RngV1::new(3);
         let (mut checked, mut worst) = (0, 0.0f32);
         for _ in 0..4000 {
@@ -1341,6 +1361,59 @@ mod tests {
         assert_eq!(stepped.model.score(&g).unwrap().value.to_bits(), after.value.to_bits());
     }
 
+    /// Review finding: crossing the capacity with a hit and a miss in one
+    /// decision must not drop the hit (it panicked), and scores as cold.
+    #[test]
+    fn cache_eviction_keeps_the_decisions_keys() {
+        let net = EntitiesNetV1::init(tiny(), 17);
+        let g = graph();
+        net.score(&g).unwrap();
+        let filled = LEAF_KV.with(|c| c.borrow().iter().find(|(m, _)| *m == net.id).unwrap().1.len());
+        let mut changed = g.clone();
+        let leaf = changed.node_type.iter().position(|&t| t == LEAF).unwrap();
+        changed.leaf_value[leaf] += 1.0;
+        let cold = net.forward(&changed, Some(&mut RngV1::new(1)), None).unwrap();
+        // One block's worth of room: the changed leaf's misses overflow it.
+        let mut map: HashMap<LeafKey, Box<[f32]>> = (0..filled as u32).map(|r| ((0, r, 0, 0), vec![].into())).collect();
+        let keys = [(0u16, 0u32, 0u32, 0u16), (0, u32::MAX, 0, 0)];
+        assert_eq!(keys_to_fill(&mut map, &keys, filled), keys.to_vec());
+        LEAF_CACHE_CAPACITY.store(filled, std::sync::atomic::Ordering::Relaxed);
+        let warm = net.score(&changed);
+        LEAF_CACHE_CAPACITY.store(1 << 18, std::sync::atomic::Ordering::Relaxed);
+        let warm = warm.unwrap();
+        assert_eq!(warm.value.to_bits(), cold.value.to_bits());
+        assert_eq!(
+            warm.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            cold.tape.vals[cold.logits].iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    /// Review finding: a group's dropout mask must not depend on how the
+    /// batch is split across workers.
+    #[test]
+    fn dropout_masks_do_not_depend_on_the_split() {
+        let net = EntitiesNetV1::init(ConfigV1 { leaf_dropout: 0.5, ..tiny() }, 19);
+        let g = graph();
+        let groups: Vec<GroupV1> = (0..6)
+            .map(|k| GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: k % 3 }], advantage: 0.3, value_target: 0.1 })
+            .collect();
+        let whole = |seed| {
+            let mut grad = vec![0.0; net.values.len()];
+            net.gae_loss_gradient(&groups, 0.5, seed, &mut grad).unwrap();
+            grad
+        };
+        let mut split = vec![0.0; net.values.len()];
+        for (k, part) in groups.chunks(4).enumerate() {
+            let mut grad = vec![0.0; net.values.len()];
+            net.gae_loss_gradient_scaled(part, 4 * k, groups.len(), 0.5, 7, &mut grad).unwrap();
+            split.iter_mut().zip(&grad).for_each(|(a, b)| *a += b);
+        }
+        let distance = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let scale = whole(7).iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(distance(&whole(7), &split) < 1e-5 * scale, "split changed the masks");
+        assert!(distance(&whole(7), &whole(8)) > 1e-3 * scale, "the seed must matter");
+    }
+
     #[test]
     fn adam_reduces_the_loss() {
         let mut state = TrainStateV1::fresh(EntitiesNetV1::init(tiny(), 11));
@@ -1350,7 +1423,7 @@ mod tests {
             let group =
                 GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
             let mut grad = vec![0.0; state.model.values.len()];
-            state.model.gae_loss_gradient(&[group], 0.5, &mut RngV1::new(1), &mut grad).unwrap();
+            state.model.gae_loss_gradient(&[group], 0.5, 1, &mut grad).unwrap();
             state.adam_step(&grad, 1e-2);
         }
         assert!(loss(&state.model, &g) < before);

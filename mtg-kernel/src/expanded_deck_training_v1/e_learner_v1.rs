@@ -12,8 +12,9 @@
 //!
 //! **Update.** The ordinary CPU GAE update (`gae_advantage_value/v1`,
 //! entropy 0): the same trajectory checks, replay and GAE targets as net-8's,
-//! then the entities GAE loss (training forwards with leaf dropout, seeded by
-//! the Adam step) and one Adam step. Groups are split across the preparation
+//! then the entities GAE loss (training forwards with leaf dropout, one
+//! stream per group, seeded by the Adam step and the group's ordinal, so the
+//! worker count does not change the masks) and one Adam step. Groups are split across the preparation
 //! workers. The receipt has the net-8 update's fields.
 //!
 //! **Platform libm only.** Refused as by the wide learner: portable math,
@@ -34,7 +35,7 @@ use super::{
 };
 use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::entities_graph_v1::graph_of_tensor_v1;
-use crate::entities_net_v1::{ConfigV1, EntitiesNetV1, GroupV1, RngV1, SubstepV1, TrainStateV1};
+use crate::entities_net_v1::{ConfigV1, EntitiesNetV1, GroupV1, SubstepV1, TrainStateV1};
 use crate::native_flat_tensorizer_v4::{FEATURE_CONTRACT_DIGEST_V4, FEATURE_ENCODING_DIGEST_V4};
 use crate::sideboard_play_policy_v1::{FrozenPlayPolicyV1, PlayPolicyOriginV1, FRESH_FEATURE_IDENTITY_V4};
 use crate::training_math_v1::TrainingMathV1;
@@ -500,10 +501,10 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
             .chunks(chunk)
             .enumerate()
             .map(|(k, part)| {
-                let seed = state.step.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k as u64;
+                let seed = state.step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 scope.spawn(move || {
                     let mut grad = vec![0.0f32; model.values.len()];
-                    let loss = model.gae_loss_gradient_scaled(part, count, value_coefficient, &mut RngV1::new(seed), &mut grad)?;
+                    let loss = model.gae_loss_gradient_scaled(part, k * chunk, count, value_coefficient, seed, &mut grad)?;
                     Ok((grad, loss.policy_term, loss.value_term))
                 })
             })
