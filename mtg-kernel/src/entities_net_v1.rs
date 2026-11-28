@@ -35,6 +35,9 @@ const NODE_TYPES: usize = 8;
 /// entities view, so it gets no layer.
 const LOCAL_TYPES: [u8; 6] = [ROOT, PLAYER, STACK_OBJECT, PERMANENT, CARD, ABILITY];
 
+/// Groups per training forward: their substeps' graphs run as one batch.
+const BATCH_GROUPS: usize = 16;
+
 /// Edge label row of containment (a node's leaves and its abilities).
 pub const EDGE_NONE: u16 = 0;
 /// Edge label row of a card's name leaf.
@@ -312,15 +315,8 @@ impl<'m> Tape<'m> {
         for _ in 0..n {
             y.extend_from_slice(&self.w[l.b..l.b + l.o]);
         }
-        let (xs, w) = (&self.vals[x], self.w);
-        for r in 0..n {
-            let xr = &xs[r * l.i..(r + 1) * l.i];
-            let yr = &mut y[r * l.o..(r + 1) * l.o];
-            for (o, out) in yr.iter_mut().enumerate() {
-                let wr = &w[l.w + o * l.i..l.w + (o + 1) * l.i];
-                *out += dot(xr, wr);
-            }
-        }
+        // y += x W^T (W is [o, i] row-major).
+        gemm(n, l.i, l.o, &self.vals[x], (l.i, 1), &self.w[l.w..l.w + l.o * l.i], (1, l.i), &mut y, l.o);
         self.push(Op::Linear { x, l }, y, l.o)
     }
 
@@ -467,26 +463,15 @@ impl<'m> Tape<'m> {
                 Op::Linear { x, l } => {
                     let xs = &self.vals[*x];
                     let n = xs.len() / l.i;
-                    let mut dx = vec![0.0; xs.len()];
                     for r in 0..n {
-                        let dyr = &dy[r * l.o..(r + 1) * l.o];
-                        let xr = &xs[r * l.i..(r + 1) * l.i];
-                        let dxr = &mut dx[r * l.i..(r + 1) * l.i];
-                        for (o, &d) in dyr.iter().enumerate() {
-                            if d == 0.0 {
-                                continue;
-                            }
-                            grad[l.b + o] += d;
-                            let wr = &self.w[l.w + o * l.i..l.w + (o + 1) * l.i];
-                            let gr = &mut grad[l.w + o * l.i..l.w + (o + 1) * l.i];
-                            for (dxc, wc) in dxr.iter_mut().zip(wr) {
-                                *dxc += d * wc;
-                            }
-                            for (gc, xc) in gr.iter_mut().zip(xr) {
-                                *gc += d * xc;
-                            }
+                        for (gb, d) in grad[l.b..l.b + l.o].iter_mut().zip(&dy[r * l.o..(r + 1) * l.o]) {
+                            *gb += d;
                         }
                     }
+                    // dW += dy^T x, dx = dy W.
+                    gemm(l.o, n, l.i, &dy, (1, l.o), xs, (l.i, 1), &mut grad[l.w..l.w + l.o * l.i], l.i);
+                    let mut dx = vec![0.0; xs.len()];
+                    gemm(n, l.o, l.i, &dy, (l.o, 1), &self.w[l.w..l.w + l.o * l.i], (l.i, 1), &mut dx, l.i);
                     acc(&mut g, *x, &dx, xs.len());
                 }
                 Op::Add { a, b } => {
@@ -603,17 +588,26 @@ impl<'m> Tape<'m> {
     }
 }
 
-/// A dot product in 8 lanes, so it vectorizes.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut lanes = [0.0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for k in 0..8 {
-            lanes[k] += x[k] * y[k];
-        }
+/// `c += a b` for an `m x k` matrix `a` and a `k x n` matrix `b`, each given
+/// with its (row, column) strides, and `c` row-major with row stride `ldc`.
+#[allow(clippy::too_many_arguments)]
+fn gemm(m: usize, k: usize, n: usize, a: &[f32], sa: (usize, usize), b: &[f32], sb: (usize, usize), c: &mut [f32], ldc: usize) {
+    if m == 0 || k == 0 || n == 0 {
+        return;
     }
-    lanes.iter().sum::<f32>() + tail
+    assert!(
+        (m - 1) * sa.0 + (k - 1) * sa.1 < a.len() && (k - 1) * sb.0 + (n - 1) * sb.1 < b.len() && (m - 1) * ldc + n <= c.len(),
+        "gemm operands out of range"
+    );
+    // SAFETY: the assert bounds every element the strides reach.
+    unsafe {
+        matrixmultiply::sgemm(
+            m, k, n, 1.0,
+            a.as_ptr(), sa.0 as isize, sa.1 as isize,
+            b.as_ptr(), sb.0 as isize, sb.1 as isize,
+            1.0, c.as_mut_ptr(), ldc as isize, 1,
+        );
+    }
 }
 
 fn acc(g: &mut [Option<Vec<f32>>], id: Id, d: &[f32], len: usize) {
@@ -749,9 +743,12 @@ pub struct OutputV1 {
 struct Forward<'m> {
     tape: Tape<'m>,
     logits: Id,
+    /// Each graph's rows of `logits`.
+    ranges: Vec<std::ops::Range<usize>>,
     score: Id,
-    sign: [f32; 2],
-    value: f32,
+    /// Per PLAYER row of `score`: +1 for the deciding player, -1 otherwise.
+    signs: Vec<f32>,
+    values: Vec<f32>,
 }
 
 impl EntitiesNetV1 {
@@ -814,8 +811,8 @@ impl EntitiesNetV1 {
 
     /// Scores one decision (inference: no dropout).
     pub fn score(&self, graph: &EntityGraphV1) -> Result<OutputV1, String> {
-        let f = self.forward(graph, None, None)?;
-        Ok(OutputV1 { logits: f.tape.vals[f.logits].clone(), value: f.value })
+        let f = self.forward(&[graph], None, None)?;
+        Ok(OutputV1 { logits: f.tape.vals[f.logits].clone(), value: f.values[0] })
     }
 
     /// One pre-norm transformer layer whose queries are `nodes` and whose
@@ -956,40 +953,50 @@ impl EntitiesNetV1 {
         }
     }
 
-    /// A forward pass. Inference (`dropout` None) reads leaf tokens from
-    /// the thread's cache; training with a `batch` reads them from it; with
-    /// neither cache the leaf tokens run through the tape (the reference).
+    /// Each leaf's visibility under leaf dropout (the deciding player's leaf
+    /// is spared), drawn from `rng` in node order.
+    fn dropout_mask(&self, g: &EntityGraphV1, rng: &mut RngV1) -> Vec<bool> {
+        let config = self.layout.config;
+        (0..g.node_type.len())
+            .map(|i| {
+                g.node_type[i] == LEAF
+                    && (config.leaf_dropout <= 0.0
+                        || g.leaf_row[i] as usize == config.decision_row
+                        || rng.unit() >= config.leaf_dropout)
+            })
+            .collect()
+    }
+
+    /// A forward pass over a batch of graphs, packed as one graph whose
+    /// components only meet in the per-graph global attention and heads.
+    /// Inference (`masks` None: every leaf visible) reads leaf tokens from the
+    /// thread's cache; training with a leaf `batch` reads them from it; with
+    /// masks and no batch the leaf tokens run through the tape (the reference).
     fn forward<'m>(
         &'m self,
-        g: &EntityGraphV1,
-        mut dropout: Option<&mut RngV1>,
+        graphs: &[&EntityGraphV1],
+        masks: Option<&[Vec<bool>]>,
         mut batch: Option<&mut LeafBatch>,
     ) -> Result<Forward<'m>, String> {
         let config = self.layout.config;
-        g.validate(&config)?;
         let lay = &self.layout;
         let d = config.d_model;
+        let packed = pack(graphs, &config)?;
+        let (g, graph_of) = (&packed.graph, &packed.graph_of);
         let n = g.node_type.len();
         let mut t = Tape::new(&self.values, config.heads);
-
-        // Visible leaves (leaf dropout spares the deciding player's leaf).
-        let visible: Vec<bool> = (0..n)
-            .map(|i| {
-                g.node_type[i] == LEAF
-                    && match dropout.as_deref_mut() {
-                        Some(rng) if config.leaf_dropout > 0.0 && g.leaf_row[i] as usize != config.decision_row => {
-                            rng.unit() >= config.leaf_dropout
-                        }
-                        _ => true,
-                    }
-            })
-            .collect();
+        let visible: Vec<bool> = match masks {
+            Some(masks) => masks.concat(),
+            None => g.node_type.iter().map(|&x| x == LEAF).collect(),
+        };
+        if visible.len() != n {
+            return Err("entities dropout masks do not match the graphs".into());
+        }
 
         // Initial embeddings: type, plus a leaf's row and scaled value. With
-        // the cache (inference), leaf tokens come from it instead.
-        // `h` holds a row per node, or, with the cache, per internal node:
-        // `row[i]` is node `i`'s row.
-        let cache = dropout.is_none() || batch.is_some();
+        // a cache, leaf tokens come from it instead, and `h` holds only the
+        // internal nodes: `row[i]` is node `i`'s row.
+        let cache = masks.is_none() || batch.is_some();
         let held: Vec<usize> = (0..n).filter(|&i| !cache || g.node_type[i] != LEAF).collect();
         let mut row = vec![usize::MAX; n];
         for (r, &i) in held.iter().enumerate() {
@@ -1062,51 +1069,102 @@ impl EntitiesNetV1 {
             }
         }
 
-        // Global layers over [CLS, internal nodes].
+        // Global layers over each graph's [CLS, internal nodes]: rows are the
+        // graphs' CLS tokens, then every internal node; keys stay per graph.
+        let count = graphs.len();
         let internal: Vec<usize> = (0..n).filter(|&i| g.node_type[i] != LEAF).collect();
         let cls = t.param(lay.cls, d);
+        let cls = t.select(cls, vec![0; count]);
         let body = t.select(h, internal.iter().map(|&i| row[i]).collect());
         let mut x = t.concat(vec![cls, body]);
-        let all: Vec<usize> = (0..=internal.len()).collect();
+        let slot: HashMap<usize, usize> = internal.iter().enumerate().map(|(k, &i)| (i, count + k)).collect();
+        let mut members: Vec<Vec<usize>> = (0..count).map(|k| vec![k]).collect();
+        for &i in &internal {
+            members[graph_of[i]].push(slot[&i]);
+        }
+        let mut keys = members.clone();
+        keys.extend(internal.iter().map(|&i| members[graph_of[i]].clone()));
         for b in &lay.global {
-            x = self.block(&mut t, b, x, None, None, vec![all.clone(); internal.len() + 1]);
+            x = self.block(&mut t, b, x, None, None, keys.clone());
         }
         let z = t.norm(x, lay.final_norm);
-        let slot: HashMap<usize, usize> = internal.iter().enumerate().map(|(k, &i)| (i, k + 1)).collect();
 
-        // Policy: each candidate node's score.
+        // Policy: each candidate node's score, the graphs' candidates in order.
         let cand = t.select(z, g.candidates.iter().map(|c| slot[&(*c as usize)]).collect());
         let p1 = t.linear(cand, lay.policy.0);
         let p1 = t.relu(p1);
         let logits = t.linear(p1, lay.policy.1);
 
-        // Value: tanh(own player's score - the opponent's).
+        // Value: tanh(own player's score - the opponent's), per graph.
         let players: Vec<usize> = (0..n).filter(|&i| g.node_type[i] == PLAYER).collect();
-        let own = |p: usize| {
-            g.edges.iter().any(|&(c, q, _)| {
-                q as usize == p && g.node_type[c as usize] == LEAF && g.leaf_row[c as usize] as usize == config.decision_row
-            })
-        };
-        let sign = [players[0], players[1]].map(|p| if own(p) { 1.0 } else { -1.0 });
-        if sign[0] == sign[1] {
-            return Err("entities graph needs exactly one deciding player".into());
-        }
         let pz = t.select(z, players.iter().map(|p| slot[p]).collect());
         let v1 = t.linear(pz, lay.value.0);
         let v1 = t.relu(v1);
         let score = t.linear(v1, lay.value.1);
+        let mut signs = vec![0.0f32; players.len()];
+        for (k, &p) in players.iter().enumerate() {
+            signs[k] = if packed.own[p] { 1.0 } else { -1.0 };
+        }
         let s = &t.vals[score];
-        let value = (sign[0] * s[0] + sign[1] * s[1]).tanh();
-        Ok(Forward { tape: t, logits, score, sign, value })
+        let values = (0..count)
+            .map(|k| {
+                if signs[2 * k] == signs[2 * k + 1] {
+                    return Err("entities graph needs exactly one deciding player".to_string());
+                }
+                Ok((signs[2 * k] * s[2 * k] + signs[2 * k + 1] * s[2 * k + 1]).tanh())
+            })
+            .collect::<Result<Vec<f32>, String>>()?;
+        Ok(Forward { tape: t, logits, ranges: packed.ranges, score, signs, values })
     }
 
-    /// Back-propagates `dlogits` and `dvalue` (gradients of a loss with
-    /// respect to this decision's outputs) into `grad`.
-    fn backward(f: &Forward<'_>, dlogits: &[f32], dvalue: f32, grad: &mut [f32], leaf_grad: &mut [f32]) {
-        let dpre = dvalue * (1.0 - f.value * f.value);
-        let dscore = vec![dpre * f.sign[0], dpre * f.sign[1]];
+    /// Back-propagates `dlogits` and `dvalues` (gradients of a loss with
+    /// respect to the batch's outputs) into `grad`.
+    fn backward(f: &Forward<'_>, dlogits: &[f32], dvalues: &[f32], grad: &mut [f32], leaf_grad: &mut [f32]) {
+        let dscore: Vec<f32> = f
+            .signs
+            .iter()
+            .enumerate()
+            .map(|(k, sign)| dvalues[k / 2] * (1.0 - f.values[k / 2] * f.values[k / 2]) * sign)
+            .collect();
         f.tape.backward(vec![(f.logits, dlogits.to_vec()), (f.score, dscore)], grad, leaf_grad);
     }
+}
+
+/// A batch of graphs as one: nodes, edges and candidates offset per graph,
+/// each node's graph, each graph's logit range, and the deciding players.
+struct Packed {
+    graph: EntityGraphV1,
+    graph_of: Vec<usize>,
+    ranges: Vec<std::ops::Range<usize>>,
+    own: Vec<bool>,
+}
+
+fn pack(graphs: &[&EntityGraphV1], config: &ConfigV1) -> Result<Packed, String> {
+    let mut p = Packed { graph: EntityGraphV1::default(), graph_of: Vec::new(), ranges: Vec::new(), own: Vec::new() };
+    for (k, g) in graphs.iter().enumerate() {
+        g.validate(config)?;
+        let base = p.graph.node_type.len() as u32;
+        let out = &mut p.graph;
+        out.node_type.extend_from_slice(&g.node_type);
+        out.leaf_row.extend_from_slice(&g.leaf_row);
+        out.leaf_value.extend_from_slice(&g.leaf_value);
+        out.edges.extend(g.edges.iter().map(|&(c, q, l)| (c + base, q + base, l)));
+        let first = out.candidates.len();
+        out.candidates.extend(g.candidates.iter().map(|c| c + base));
+        p.ranges.push(first..out.candidates.len());
+        p.graph_of.extend(std::iter::repeat_n(k, g.node_type.len()));
+        let mut own = vec![false; g.node_type.len()];
+        for &(c, q, _) in &g.edges {
+            if g.node_type[c as usize] == LEAF && g.leaf_row[c as usize] as usize == config.decision_row {
+                own[q as usize] = true;
+            }
+        }
+        p.own.extend(own);
+    }
+    if graphs.is_empty() {
+        return Err("entities forward of no graphs".into());
+    }
+    Ok(p)
 }
 
 // --------------------------------------------------------------- training
@@ -1167,35 +1225,47 @@ impl EntitiesNetV1 {
         let count = batch as f32;
         let mut leaves = LeafBatch::default();
         let (mut policy_sum, mut value_sum) = (0.0f32, 0.0f32);
+        // Every substep with its group, substep index and dropout mask (each
+        // group's stream, in substep order), then forwards of BATCH_GROUPS
+        // groups at a time.
+        let mut rows = Vec::new();
         for (gi, group) in groups.iter().enumerate() {
             if group.substeps.is_empty() || !group.advantage.is_finite() || !group.value_target.is_finite() {
                 return Err(format!("entities group {gi} is empty or has a non-finite target"));
             }
-            let d_joint = -group.advantage / count;
             let mut rng = RngV1::new(seed ^ RngV1::new((first + gi) as u64).next_u64());
             for (si, sub) in group.substeps.iter().enumerate() {
-                let f = self.forward(sub.graph, Some(&mut rng), Some(&mut leaves))?;
-                let logits = &f.tape.vals[f.logits];
+                rows.push((gi, si, sub, self.dropout_mask(sub.graph, &mut rng)));
+            }
+        }
+        for part in rows.chunk_by(|a, b| a.0 / BATCH_GROUPS == b.0 / BATCH_GROUPS) {
+            let graphs: Vec<&EntityGraphV1> = part.iter().map(|r| r.2.graph).collect();
+            let masks: Vec<Vec<bool>> = part.iter().map(|r| r.3.clone()).collect();
+            let f = self.forward(&graphs, Some(&masks), Some(&mut leaves))?;
+            let all = &f.tape.vals[f.logits];
+            let mut dlogits = vec![0.0f32; all.len()];
+            let mut dvalues = vec![0.0f32; part.len()];
+            for (k, &(gi, si, sub, _)) in part.iter().enumerate() {
+                let group = &groups[gi];
+                let range = f.ranges[k].clone();
+                let logits = &all[range.clone()];
                 if sub.selected >= logits.len() {
                     return Err(format!("entities group {gi} substep {si}: selected out of range"));
                 }
                 let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let lse = m + logits.iter().map(|l| (l - m).exp()).sum::<f32>().ln();
                 policy_sum += -group.advantage * (logits[sub.selected] - lse);
-                let dlogits: Vec<f32> = logits
-                    .iter()
-                    .enumerate()
-                    .map(|(a, l)| d_joint * ((a == sub.selected) as u8 as f32 - (l - lse).exp()))
-                    .collect();
-                let dvalue = if si == 0 {
-                    let err = f.value - group.value_target;
+                let d_joint = -group.advantage / count;
+                for (a, (out, l)) in dlogits[range].iter_mut().zip(logits).enumerate() {
+                    *out = d_joint * ((a == sub.selected) as u8 as f32 - (l - lse).exp());
+                }
+                if si == 0 {
+                    let err = f.values[k] - group.value_target;
                     value_sum += err * err;
-                    value_coefficient * 2.0 * err / count
-                } else {
-                    0.0
-                };
-                Self::backward(&f, &dlogits, dvalue, grad, &mut leaves.grad);
+                    dvalues[k] = value_coefficient * 2.0 * err / count;
+                }
             }
+            Self::backward(&f, &dlogits, &dvalues, grad, &mut leaves.grad);
         }
         self.leaf_backward(&leaves, grad);
         let (policy_term, value_term) = (policy_sum / count, value_sum / count);
@@ -1348,17 +1418,17 @@ mod tests {
     fn cached_leaves_give_the_uncached_bits() {
         let net = EntitiesNetV1::init(tiny(), 13);
         let g = graph();
-        let uncached = net.forward(&g, Some(&mut RngV1::new(1)), None).unwrap();
+        let uncached = net.forward(&[&g], Some(&[net.dropout_mask(&g, &mut RngV1::new(1))]), None).unwrap();
         let reference: Vec<u32> = uncached.tape.vals[uncached.logits].iter().map(|x| x.to_bits()).collect();
         for _ in 0..2 {
             let cached = net.score(&g).unwrap();
             assert_eq!(cached.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), reference);
-            assert_eq!(cached.value.to_bits(), uncached.value.to_bits());
+            assert_eq!(cached.value.to_bits(), uncached.values[0].to_bits());
         }
         let mut stepped = TrainStateV1::fresh(net);
         stepped.adam_step(&vec![1e-3; stepped.model.values.len()], 1e-2);
-        let after = stepped.model.forward(&g, Some(&mut RngV1::new(1)), None).unwrap();
-        assert_eq!(stepped.model.score(&g).unwrap().value.to_bits(), after.value.to_bits());
+        let after = stepped.model.forward(&[&g], Some(&[stepped.model.dropout_mask(&g, &mut RngV1::new(1))]), None).unwrap();
+        assert_eq!(stepped.model.score(&g).unwrap().value.to_bits(), after.values[0].to_bits());
     }
 
     /// Review finding: crossing the capacity with a hit and a miss in one
@@ -1372,7 +1442,7 @@ mod tests {
         let mut changed = g.clone();
         let leaf = changed.node_type.iter().position(|&t| t == LEAF).unwrap();
         changed.leaf_value[leaf] += 1.0;
-        let cold = net.forward(&changed, Some(&mut RngV1::new(1)), None).unwrap();
+        let cold = net.forward(&[&changed], Some(&[net.dropout_mask(&changed, &mut RngV1::new(1))]), None).unwrap();
         // One block's worth of room: the changed leaf's misses overflow it.
         let mut map: HashMap<LeafKey, Box<[f32]>> = (0..filled as u32).map(|r| ((0, r, 0, 0), vec![].into())).collect();
         let keys = [(0u16, 0u32, 0u32, 0u16), (0, u32::MAX, 0, 0)];
@@ -1381,7 +1451,7 @@ mod tests {
         let warm = net.score(&changed);
         LEAF_CACHE_CAPACITY.store(1 << 18, std::sync::atomic::Ordering::Relaxed);
         let warm = warm.unwrap();
-        assert_eq!(warm.value.to_bits(), cold.value.to_bits());
+        assert_eq!(warm.value.to_bits(), cold.values[0].to_bits());
         assert_eq!(
             warm.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             cold.tape.vals[cold.logits].iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -1412,6 +1482,23 @@ mod tests {
         let scale = whole(7).iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(distance(&whole(7), &split) < 1e-5 * scale, "split changed the masks");
         assert!(distance(&whole(7), &whole(8)) > 1e-3 * scale, "the seed must matter");
+    }
+
+    /// A packed batch scores each graph exactly as scoring it alone.
+    #[test]
+    fn a_batch_scores_each_graph_as_alone() {
+        let net = EntitiesNetV1::init(tiny(), 23);
+        let a = graph();
+        let mut b = graph();
+        b.leaf_value.iter_mut().for_each(|v| *v *= 0.5);
+        b.candidates.truncate(2);
+        let batch = net.forward(&[&a, &b, &a], None, None).unwrap();
+        for (k, g) in [&a, &b, &a].into_iter().enumerate() {
+            let alone = net.score(g).unwrap();
+            let logits = &batch.tape.vals[batch.logits][batch.ranges[k].clone()];
+            assert_eq!(logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), alone.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            assert_eq!(batch.values[k].to_bits(), alone.value.to_bits());
+        }
     }
 
     #[test]

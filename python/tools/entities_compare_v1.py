@@ -5,7 +5,9 @@ Both arms train fresh, on the nine-deck baseline's schedule and frozen method
 opponents current / block-start / fixed, gamma 1, lambda 0.9, lr 1e-4, value
 coefficient 0.5, entropy 0), under the same run label, so both arms play the
 same seeds. Only the learner differs: the fresh net-8 or the fresh entities
-net on the same FlatV4 shell (``entities_init_v1 sources``). The fixed
+net on the same FlatV4 shell (``entities_init_v1 sources``). Updates are
+serial in both arms (preparation workers 1): the entities update reads its
+saved rows without replaying them and uses every core for its gradient. The fixed
 opponent is that fresh net-8 in both arms (the baseline's A48 is not
 available here).
 
@@ -44,7 +46,7 @@ def block_config(source: dict, fixed: dict, block: int, decks_path: Path, worker
     config = ndb.block_config({
         "run": RUN, "block": block, "runtime_decks": str(decks_path), "initial_source": source,
         "fixed_opponent": fixed, "update_backend": {"kind": "cpu"}, "collection_workers": workers,
-        "preparation_workers": workers, "output_directory": str(native)})
+        "preparation_workers": 1, "output_directory": str(native)})
     config["opponents"][0]["id"] = FIXED_ID
     for iteration in config["iterations"]:
         for episode in iteration["episodes"]:

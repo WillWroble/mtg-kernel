@@ -14,6 +14,9 @@ mimalloc = { version = "=0.1.43", default-features = false }
 burn = { version = "=0.21.0", default-features = false, features = ["std", "autodiff"], optional = true }
 burn-cuda = { version = "=0.21.0", default-features = false, features = ["std"], optional = true }
 cudarc = { version = "=0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cuda-12080", "dynamic-loading"], optional = true }
+# Blocked SIMD GEMM for the entities net's batched Linears (`entities_net_v1`).
+# Already in the lock (through burn); pinned exactly, as the others.
+matrixmultiply = "=0.3.11"
 # Pure-Rust libm (FreeBSD msun port) for the portable training math
 # (`training_math_v1`): the same bits on every x86-64 system. Pinned exactly,
 # since its version is part of that identity.

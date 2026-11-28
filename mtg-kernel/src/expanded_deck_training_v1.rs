@@ -5009,6 +5009,30 @@ fn replay_learner_groups_v1<'a>(
     Ok(groups)
 }
 
+/// The learner's groups of a trajectory read from its saved rows, without
+/// replaying any forward: the entities update's (`e_learner_v1`), which
+/// trusts the collected outputs instead of re-deriving them.
+fn saved_learner_groups_v1(
+    episode_ordinal: usize,
+    t: &ExpandedTrajectoryV1,
+) -> Result<Vec<LearnerTensorGroupV1<'_>>, String> {
+    validate_trajectory(t)?;
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
+    for row in t.decisions.iter().filter(|row| row.actor == t.episode.learner_seat) {
+        group.push((row, row.tensor.tensor()));
+        if row.substep_index + 1 == row.substep_count {
+            groups.push((
+                t.terminal.terminal_reward[row.actor as usize] as i8,
+                episode_ordinal,
+                std::mem::take(&mut group),
+            ));
+        }
+    }
+    ensure(group.is_empty(), "trajectory ends inside a physical decision")?;
+    Ok(groups)
+}
+
 /// Shared serial replay validation and ordered actor dispatch. An optional
 /// fused learner consumes the same rows without retaining their decoded tensors.
 fn visit_serial_replay_rows_v1<'a, E: From<String>>(

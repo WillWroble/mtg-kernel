@@ -11,7 +11,9 @@
 //! With a checkpoint, `checkpoint` pins an [`ELearnerCheckpointV1`] record.
 //!
 //! **Update.** The ordinary CPU GAE update (`gae_advantage_value/v1`,
-//! entropy 0): the same trajectory checks, replay and GAE targets as net-8's,
+//! entropy 0): the same trajectory checks and GAE targets as net-8's, but no
+//! replay: the learner's groups and baselines are read from the saved rows
+//! (serial updates only, since a prepared run expects replay telemetry),
 //! then the entities GAE loss (training forwards with leaf dropout, one
 //! stream per group, seeded by the Adam step and the group's ordinal, so the
 //! worker count does not change the masks) and one Adam step. Groups are split across the preparation
@@ -25,12 +27,12 @@
 use super::record_envelope_v1::{self, open_v1};
 use super::w_learner_v1::WUpdateInputsV1;
 use super::{
-    compute_gae_targets_of_values_v1, ensure, err, inference_schema_v1, ordered_update_preparation,
+    compute_gae_targets_of_values_v1, ensure, err, inference_schema_v1,
     publish_json, publish_json_bytes_v1, read_pinned_bytes, read_trajectory_batch_bounded_v1,
-    replay_learner_groups_v1, validate_actual_behaviors_v1, validate_trajectory,
+    validate_trajectory,
     CheckpointInputExpectationV1, CollectionSamplerV1, ExpandedInferenceIdentityV1,
     ExpandedLossSelectionV1, ExpandedModelSourceV1, ExpandedSeatBehaviorV1,
-    ExpandedUpdateBackendV1, OpponentCacheV1, PinnedFileV1, GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1,
+    ExpandedUpdateBackendV1, PinnedFileV1, GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1,
     MAX_FILE_BYTES,
 };
 use crate::card_def::KERNEL_CARDDB_HASH;
@@ -379,7 +381,6 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         value_coefficient,
         output_directory,
         preparation_workers,
-        max_prepared_tensor_mebibytes,
         max_batch_bytes,
         training_math,
         record_envelope,
@@ -406,7 +407,7 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
             return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
         }
     }
-    let workers = preparation_workers.unwrap_or(1);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let episodes = read_trajectory_batch_bounded_v1(&trajectories, workers, max_batch_bytes)?;
     let mut ids = BTreeSet::new();
     for episode in &episodes {
@@ -426,33 +427,19 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     }
     let input_read_seconds = started.elapsed().as_secs_f64();
 
-    // Replay: every actor-visible row, the learner's with the entities net.
+    // No replay: the learner's groups come from the saved rows, and the
+    // collected values are the GAE baselines. A prepared run would expect the
+    // replay's preparation telemetry, so the entities arm runs serial updates
+    // (preparation workers 1); the gradient still uses every core.
+    ensure(
+        preparation_workers.is_none(),
+        "an entities update replays nothing: run it with preparation_workers 1",
+    )?;
     let replay_started = std::time::Instant::now();
-    let max_groups = ordered_update_preparation::preparation_groups_bound_v1(max_batch_bytes);
-    let (tensor_groups, preparation_telemetry) = match preparation_workers {
-        Some(workers) => {
-            let prepared = ordered_update_preparation::prepare_v1(
-                &episodes,
-                &policy,
-                &learner,
-                workers,
-                max_prepared_tensor_mebibytes,
-                max_groups,
-                training_math,
-            )?;
-            (prepared.groups, Some(prepared.telemetry))
-        }
-        None => {
-            let mut groups = Vec::new();
-            let mut opponents = OpponentCacheV1::for_replay_v1().with_training_math_v1(training_math);
-            for (ordinal, episode) in episodes.iter().enumerate() {
-                let opponent = episode.episode.opponent.as_ref().map(|s| opponents.load(s)).transpose()?;
-                validate_actual_behaviors_v1(episode, &learner, opponent.as_ref().map(|o| &o.behavior))?;
-                groups.extend(replay_learner_groups_v1(ordinal, episode, &policy, opponent.as_ref().map(|o| &o.policy))?);
-            }
-            (groups, None)
-        }
-    };
+    let mut tensor_groups = Vec::new();
+    for (ordinal, episode) in episodes.iter().enumerate() {
+        tensor_groups.extend(super::saved_learner_groups_v1(ordinal, episode)?);
+    }
     ensure(!tensor_groups.is_empty(), "no learner decisions")?;
     let values = tensor_groups
         .iter()
@@ -573,13 +560,10 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         "e_learner":{"architecture":E_ARCHITECTURE_V1, "state":container}});
     training_math.record_v1(&mut result);
     result["advantage_statistics"] = json!(gae.statistics);
-    if let Some(telemetry) = preparation_telemetry {
-        result["update_preparation"] = serde_json::to_value(telemetry).map_err(err)?;
-    }
     result["input_read_seconds"] = json!(input_read_seconds);
     result["behavior_replay_seconds"] = json!(behavior_replay_seconds);
     result["learner_update_seconds"] = json!(learner_update_seconds);
-    result["e_learner_workers_requested"] = json!(workers);
+    result["e_learner_gradient_threads"] = json!(workers);
     result["checkpoint_io_seconds"] = json!(checkpoint_started.elapsed().as_secs_f64());
     result["update_elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
     publish_json(&output_directory, "update.json", &result)?;
