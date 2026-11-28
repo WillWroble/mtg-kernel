@@ -17,19 +17,18 @@
 # one arm gives it every CPU and skips the evaluation, which needs both.
 set -euo pipefail
 
-# Stops this pod on RunPod: runpodctl, else the API with the pod's key.
-stop_pod() {
-    if [ -z "${RUNPOD_POD_ID:-}" ] || [ "${STOP_POD:-1}" != 1 ]; then
-        return 0
+# shellcheck source=runpod_stop_v1.sh
+source "$(dirname "${BASH_SOURCE[0]}")/runpod_stop_v1.sh"
+
+# The EXIT trap of `main`: stops the pod, and turns a successful run whose
+# pod did not stop into status 3, so a shutdown failure is never reported
+# as success.
+finish() {
+    local status=$1
+    if ! stop_pod && [ "$status" = 0 ]; then
+        status=3
     fi
-    if command -v runpodctl > /dev/null && runpodctl stop pod "$RUNPOD_POD_ID"; then
-        return 0
-    fi
-    if [ -n "${RUNPOD_API_KEY:-}" ]; then
-        curl -fsS -H "Content-Type: application/json" -H "Authorization: Bearer $RUNPOD_API_KEY" \
-            -d "{\"query\":\"mutation { podStop(input: {podId: \\\"$RUNPOD_POD_ID\\\"}) { id } }\"}" \
-            https://api.runpod.io/graphql || true
-    fi
+    exit "$status"
 }
 
 # Runs COMMAND... under a positive DURATION (timeout(1) syntax). On expiry
@@ -106,10 +105,9 @@ workflow() {
 }
 
 main() {
-    local root=$1 blocks=$2 hours=${3:-6} status=0
-    trap stop_pod EXIT
-    run_with_deadline "${hours}h" "$0" --workflow "$root" "$blocks" || status=$?
-    exit "$status"
+    local root=$1 blocks=$2 hours=${3:-6}
+    trap 'finish $?' EXIT
+    run_with_deadline "${hours}h" "$0" --workflow "$root" "$blocks"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

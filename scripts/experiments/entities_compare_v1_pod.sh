@@ -2,28 +2,57 @@
 # A RunPod pod's start command for the entities comparison:
 #
 #   curl -fsSL https://raw.githubusercontent.com/WillWroble/mtg-kernel/COMMIT/scripts/experiments/entities_compare_v1_pod.sh \
-#       | bash -s COMMIT BLOCKS MAX_HOURS
+#       | [ARMS=...] [GRACE=SECONDS] bash -s COMMIT BLOCKS MAX_HOURS
 #
-# Installs the pinned Rust toolchain if missing, checks out COMMIT under
-# /workspace/mtg-kernel, and runs entities_compare_v1.sh with results under
-# /workspace/compare and its log in /workspace/compare.log. /workspace is the
-# pod's volume, so the results survive the pod stopping. A restarted pod
-# resumes the run.
+# Arms the pod's stop guard and one absolute deadline of MAX_HOURS first,
+# then, within that deadline, installs the pinned Rust toolchain if missing,
+# checks out COMMIT under /workspace/mtg-kernel, and runs
+# entities_compare_v1.sh on the remaining budget, with results under
+# /workspace/compare and this log in /workspace/compare.log. /workspace is
+# the pod's (network) volume, so results survive the pod; a new pod on the
+# same volume resumes. However this ends, the pod is stopped; after a
+# failure it first waits GRACE seconds (default 0), so its log can be read.
 set -euo pipefail
 COMMIT=$1
 BLOCKS=$2
 MAX_HOURS=$3
+GRACE=${GRACE:-0}
+RAW=https://raw.githubusercontent.com/WillWroble/mtg-kernel/$COMMIT/scripts/experiments
 REPO=/workspace/mtg-kernel
 exec >> /workspace/compare.log 2>&1
-echo "== $(date -u) start: commit $COMMIT, $BLOCKS blocks, $MAX_HOURS h"
+echo "== $(date -u) start: commit $COMMIT, ${ARMS:-net8 entities}, $BLOCKS blocks, $MAX_HOURS h"
 
-if ! command -v cargo > /dev/null; then
-    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-fi
+# shellcheck source=runpod_stop_v1.sh
+source <(curl -fsSL --max-time 60 "$RAW/runpod_stop_v1.sh")
+finish() {
+    local status=$1
+    if [ "$status" != 0 ] && [ "$GRACE" -gt 0 ]; then
+        echo "== $(date -u) failed with status $status; stopping the pod in $GRACE s"
+        sleep "$GRACE"
+    fi
+    if ! stop_pod && [ "$status" = 0 ]; then
+        status=3
+    fi
+    exit "$status"
+}
+trap 'finish $?' EXIT
+deadline=$(awk -v h="$MAX_HOURS" -v now="$(date +%s)" 'BEGIN { if (!(h + 0 > 0)) exit 1; printf "%d", now + h * 3600 }') || {
+    echo "MAX_HOURS must be positive, not $MAX_HOURS"
+    exit 2
+}
+left() { echo "$(( deadline - $(date +%s) ))"; }
+
+setup() {
+    if ! command -v cargo > /dev/null; then
+        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+    fi
+    if [ ! -d "$REPO/.git" ]; then
+        git clone https://github.com/WillWroble/mtg-kernel "$REPO"
+    fi
+    git -C "$REPO" fetch origin "$COMMIT"
+    git -C "$REPO" checkout --detach "$COMMIT"
+}
+timeout --kill-after=60 "$(left)s" bash -c "set -euo pipefail; $(declare -f setup); REPO=$REPO COMMIT=$COMMIT setup"
 export PATH="$HOME/.cargo/bin:$PATH"
-if [ ! -d "$REPO/.git" ]; then
-    git clone https://github.com/WillWroble/mtg-kernel "$REPO"
-fi
-git -C "$REPO" fetch origin "$COMMIT"
-git -C "$REPO" checkout --detach "$COMMIT"
-exec "$REPO/scripts/experiments/entities_compare_v1.sh" /workspace/compare "$BLOCKS" "$MAX_HOURS"
+STOP_POD=0 "$REPO/scripts/experiments/entities_compare_v1.sh" /workspace/compare "$BLOCKS" \
+    "$(awk -v s="$(left)" 'BEGIN { printf "%.6f", s / 3600 }')"

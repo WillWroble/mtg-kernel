@@ -118,14 +118,18 @@ def win_rate(scores: list[float]) -> dict:
 def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, root: Path, workers: int,
                       binary: Path) -> list[dict]:
     """One seat's panel games, collected unless a complete collection of
-    exactly its panel exists. An interrupted collection is set aside and the
-    seat collected again; anything else fails rather than score a partial panel."""
+    exactly its panel, by this learner against this opponent, exists. An
+    interrupted collection, or one of another checkpoint pair, is set aside
+    and the seat collected again; anything else fails rather than score a
+    partial or mixed panel."""
     out = root / f"seat-{seat}"
     config = ndb.panel_config("h2h", learner, opponent, decks, str(out), workers, learner_seat=seat)
     expected = sorted(episode["id"] for episode in config["episodes"])
     receipt_path = out / "collection.json"
     if out.exists() and not receipt_path.exists():
         set_aside(out, "incomplete")
+    elif out.exists() and not same_pair(out, learner, opponent):
+        set_aside(out, "other-pair")
     if not out.exists():
         path = root / f"seat-{seat}.config.json"
         path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -133,9 +137,19 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     trajectories = [json.loads(Path(pin["path"]).read_text(encoding="utf-8")) for pin in receipt["trajectories"]]
     ids = sorted(trajectory["episode"]["id"] for trajectory in trajectories)
-    if receipt.get("complete") is not True or ids != expected:
+    if receipt.get("complete") is not True or ids != expected or not same_pair(out, learner, opponent):
         raise SystemExit(f"seat {seat}: the collection is not exactly its {len(expected)}-case panel")
     return trajectories
+
+
+def same_pair(out: Path, learner: dict, opponent: dict) -> bool:
+    """Whether a complete collection was played by ``learner`` against
+    ``opponent``: its receipt's source and every game's opponent."""
+    receipt = json.loads((out / "collection.json").read_text(encoding="utf-8"))
+    if receipt.get("source") != learner:
+        return False
+    return all(json.loads(Path(pin["path"]).read_text(encoding="utf-8"))["episode"].get("opponent") == opponent
+               for pin in receipt["trajectories"])
 
 
 def evaluate(args: argparse.Namespace) -> None:
