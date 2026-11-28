@@ -25,14 +25,16 @@ CLI:
       The entities arm's block-N checkpoint against the net-8 arm's on the
       baseline's panel (``panel_cases``: every ordered deck pair, 12 dev
       seeds, both seats; 1,944 games), collected by
-      ``expanded_deck_training_v1`` (PATH). Prints the entities win rate
-      overall and per deck with 95% intervals; a draw counts half.
+      ``expanded_deck_training_v1`` (PATH). Writes the entities win rate
+      overall and per deck with 95% intervals to --out, atomically, only for
+      the complete panel; a draw counts half.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import subprocess
 from pathlib import Path
 
@@ -63,6 +65,14 @@ def final_checkpoint(native: Path) -> dict:
     return update["checkpoint"]
 
 
+def set_aside(path: Path, reason: str) -> None:
+    """Renames ``path`` to the first free ``path.<reason>-<k>``, keeping it."""
+    k = 0
+    while path.with_name(f"{path.name}.{reason}-{k}").exists():
+        k += 1
+    path.rename(path.with_name(f"{path.name}.{reason}-{k}"))
+
+
 def run(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
     fresh, fixed = sources[args.arm], sources["net8"]
@@ -74,6 +84,14 @@ def run(args: argparse.Namespace) -> None:
         native = root / f"block-{block:02d}"
         if not (native / "completion.json").exists():
             path = root / f"block-{block:02d}.config.json"
+            # A config from before the entities update stopped replaying asks
+            # for prepared updates, which it refuses: that unfinished block
+            # restarts from its starting checkpoint with a fresh config.
+            if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("preparation_workers", 1) != 1:
+                print(json.dumps({"arm": args.arm, "block": block, "restart": "prepared-update config"}), flush=True)
+                set_aside(path, "stale")
+                if native.exists():
+                    set_aside(native, "stale")
             if not path.exists():
                 config = block_config(source, fixed, block, decks, args.workers, native)
                 path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -97,6 +115,29 @@ def win_rate(scores: list[float]) -> dict:
     return {"games": n, "win_rate": round(p, 4), "ci95": [round(p - half, 4), round(p + half, 4)]}
 
 
+def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, root: Path, workers: int,
+                      binary: Path) -> list[dict]:
+    """One seat's panel games, collected unless a complete collection of
+    exactly its panel exists. An interrupted collection is set aside and the
+    seat collected again; anything else fails rather than score a partial panel."""
+    out = root / f"seat-{seat}"
+    config = ndb.panel_config("h2h", learner, opponent, decks, str(out), workers, learner_seat=seat)
+    expected = sorted(episode["id"] for episode in config["episodes"])
+    receipt_path = out / "collection.json"
+    if out.exists() and not receipt_path.exists():
+        set_aside(out, "incomplete")
+    if not out.exists():
+        path = root / f"seat-{seat}.config.json"
+        path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
+        subprocess.run([str(binary), str(path)], check=True)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    trajectories = [json.loads(Path(pin["path"]).read_text(encoding="utf-8")) for pin in receipt["trajectories"]]
+    ids = sorted(trajectory["episode"]["id"] for trajectory in trajectories)
+    if receipt.get("complete") is not True or ids != expected:
+        raise SystemExit(f"seat {seat}: the collection is not exactly its {len(expected)}-case panel")
+    return trajectories
+
+
 def evaluate(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
     learner = arm_source(sources, "entities", args.root, args.blocks)
@@ -106,22 +147,22 @@ def evaluate(args: argparse.Namespace) -> None:
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
     scores, by_deck = [], {}
     for seat in (0, 1):  # a collection holds at most 1,024 episodes
-        out = root / f"seat-{seat}"
-        if not out.exists():
-            config = ndb.panel_config("h2h", learner, opponent, decks, str(out), args.workers, learner_seat=seat)
-            path = root / f"seat-{seat}.config.json"
-            path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
-            subprocess.run([str(args.binary), str(path)], check=True)
-        for episode_path in sorted(out.glob("episode-*.json")):
-            trajectory = json.loads(episode_path.read_text(encoding="utf-8"))
+        for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary):
             terminal, episode = trajectory["terminal"], trajectory["episode"]
             reward = terminal["terminal_reward"][episode["learner_seat"]]
             score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5
             scores.append(score)
             deck = ndb.DECK_NAMES[int(episode["id"].split("-o")[1].split("-")[0])]
             by_deck.setdefault(deck, []).append(score)
-    print(json.dumps({"entities_vs_net8": win_rate(scores),
-                      "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}, indent=1))
+    expected = len(ndb.panel_cases())
+    if len(scores) != expected:
+        raise SystemExit(f"the panel has {len(scores)} games, not {expected}")
+    report = {"entities_vs_net8": win_rate(scores),
+              "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
+    partial = args.out.with_name(args.out.name + ".partial")
+    partial.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+    os.replace(partial, args.out)
+    print(json.dumps(report, indent=1))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--root", type=Path, required=True)
     eval_parser.add_argument("--workers", type=int, required=True)
     eval_parser.add_argument("--binary", type=Path, required=True)
+    eval_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     (run if args.op == "run" else evaluate)(args)
     return 0

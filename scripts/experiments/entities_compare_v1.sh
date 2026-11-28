@@ -7,12 +7,12 @@
 # arms concurrently for BLOCKS blocks of 1,620 games (an entities iteration
 # costs about five net-8 iterations, so net-8 gets a fifth of the CPUs),
 # then, only if both arms finished, plays the final checkpoints against each
-# other (ROOT/eval.json). Rerunning resumes. Everything stops after MAX_HOURS
-# (default 6); on RunPod the pod is then stopped (set STOP_POD=0 to keep it
-# running), so a forgotten run cannot keep billing.
+# other (ROOT/eval.json, written only for the complete panel). Rerunning
+# resumes. The whole workflow, setup included, runs under one deadline of
+# MAX_HOURS (default 6, must be positive); when it ends, for any reason, the
+# pod is stopped on RunPod (set STOP_POD=0 to keep it running), so a
+# forgotten run cannot keep billing.
 set -euo pipefail
-
-left() { echo "$(( DEADLINE - $(date +%s) ))s"; }
 
 stop_pod() {
     if [ -n "${RUNPOD_POD_ID:-}" ] && [ "${STOP_POD:-1}" = 1 ]; then
@@ -20,14 +20,29 @@ stop_pod() {
     fi
 }
 
+# Runs COMMAND... under a positive DURATION (timeout(1) syntax). On expiry
+# timeout signals the command's whole process group, background children
+# included, and kills it 60 s later if it is still running. A zero or
+# negative duration is refused before anything starts (timeout would read
+# 0 as no limit).
+run_with_deadline() {
+    local duration=$1
+    shift
+    if ! awk -v d="${duration%[smhd]}" 'BEGIN { exit !(d + 0 > 0) }'; then
+        echo "the deadline must be positive, not $duration" >&2
+        return 2
+    fi
+    timeout --kill-after=60 "$duration" "$@"
+}
+
 # Runs `COMMAND... --arm ARM --workers W` for both arms in the background
-# (W from NET8_WORKERS and ENTITIES_WORKERS), each under the deadline with its
-# log in ROOT/ARM.log, and waits for each. Fails, naming every failed arm (a
-# timeout included), unless both succeed.
+# (W from NET8_WORKERS and ENTITIES_WORKERS), each with its log in
+# ROOT/ARM.log, and waits for each. Fails, naming every failed arm, unless
+# both succeed.
 run_arms() {
     local arms=(net8 entities) workers=("$NET8_WORKERS" "$ENTITIES_WORKERS") pids=() i status failed=0
     for i in 0 1; do
-        timeout "$(left)" "$@" --arm "${arms[$i]}" --workers "${workers[$i]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
+        "$@" --arm "${arms[$i]}" --workers "${workers[$i]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
         pids+=("$!")
     done
     for i in 0 1; do
@@ -41,14 +56,13 @@ run_arms() {
     return "$failed"
 }
 
-main() {
+# The workflow itself, run under the deadline by `main`.
+workflow() {
     ROOT=$(realpath -m "$1")
-    local blocks=$2 hours=${3:-6} repo
+    local blocks=$2 repo
     repo=$(cd "$(dirname "$0")/../.." && pwd)
     NET8_WORKERS=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
     ENTITIES_WORKERS=$(( $(nproc) > NET8_WORKERS + 1 ? $(nproc) - NET8_WORKERS : 1 ))
-    DEADLINE=$(( $(date +%s) + hours * 3600 ))
-    trap stop_pod EXIT
 
     cd "$repo"
     mkdir -p "$ROOT"
@@ -65,11 +79,23 @@ main() {
     run_arms python3 python/tools/entities_compare_v1.py run \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
         --binary target/release/native_expanded_training_run_v1
-    timeout "$(left)" python3 python/tools/entities_compare_v1.py eval \
+    python3 python/tools/entities_compare_v1.py eval \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
-        --workers "$(nproc)" --binary target/release/expanded_deck_training_v1 > "$ROOT/eval.json"
+        --workers "$(nproc)" --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval.json"
+}
+
+main() {
+    local root=$1 blocks=$2 hours=${3:-6} status=0
+    trap stop_pod EXIT
+    run_with_deadline "${hours}h" "$0" --workflow "$root" "$blocks" || status=$?
+    exit "$status"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    main "$@"
+    if [ "${1:-}" = --workflow ]; then
+        shift
+        workflow "$@"
+    else
+        main "$@"
+    fi
 fi
