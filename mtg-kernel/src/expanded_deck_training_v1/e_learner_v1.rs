@@ -429,9 +429,9 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     // Replay: every actor-visible row, the learner's with the entities net.
     let replay_started = std::time::Instant::now();
     let max_groups = ordered_update_preparation::preparation_groups_bound_v1(max_batch_bytes);
-    let tensor_groups = match preparation_workers {
+    let (tensor_groups, preparation_telemetry) = match preparation_workers {
         Some(workers) => {
-            ordered_update_preparation::prepare_v1(
+            let prepared = ordered_update_preparation::prepare_v1(
                 &episodes,
                 &policy,
                 &learner,
@@ -439,8 +439,8 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
                 max_prepared_tensor_mebibytes,
                 max_groups,
                 training_math,
-            )?
-            .groups
+            )?;
+            (prepared.groups, Some(prepared.telemetry))
         }
         None => {
             let mut groups = Vec::new();
@@ -450,7 +450,7 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
                 validate_actual_behaviors_v1(episode, &learner, opponent.as_ref().map(|o| &o.behavior))?;
                 groups.extend(replay_learner_groups_v1(ordinal, episode, &policy, opponent.as_ref().map(|o| &o.policy))?);
             }
-            groups
+            (groups, None)
         }
     };
     ensure(!tensor_groups.is_empty(), "no learner decisions")?;
@@ -573,6 +573,9 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         "e_learner":{"architecture":E_ARCHITECTURE_V1, "state":container}});
     training_math.record_v1(&mut result);
     result["advantage_statistics"] = json!(gae.statistics);
+    if let Some(telemetry) = preparation_telemetry {
+        result["update_preparation"] = serde_json::to_value(telemetry).map_err(err)?;
+    }
     result["input_read_seconds"] = json!(input_read_seconds);
     result["behavior_replay_seconds"] = json!(behavior_replay_seconds);
     result["learner_update_seconds"] = json!(learner_update_seconds);
