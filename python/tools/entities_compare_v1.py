@@ -35,6 +35,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -63,6 +64,23 @@ def final_checkpoint(native: Path) -> dict:
     last = json.loads(Path(completion["iterations"][-1]["path"]).read_text(encoding="utf-8"))
     update = json.loads(Path(last["update"]["path"]).read_text(encoding="utf-8"))
     return update["checkpoint"]
+
+
+def prune_block(native: Path) -> None:
+    """Deletes a finished block's bulk (about 100 MB per iteration): every
+    game file, and every update's outputs but its receipt, except the last
+    update's (the next block's start and the evaluation's checkpoint). The
+    run's and iterations' receipts stay. Idempotent."""
+    completion = json.loads((native / "completion.json").read_text(encoding="utf-8"))
+    last = json.loads(Path(completion["iterations"][-1]["path"]).read_text(encoding="utf-8"))
+    keep = Path(last["update"]["path"]).parent
+    for collect in native.glob("iterations/*/attempt-*/collect"):
+        shutil.rmtree(collect)
+    for update in native.glob("iterations/*/attempt-*/update"):
+        if update != keep:
+            for item in update.iterdir():
+                if item.name != "update.json":
+                    shutil.rmtree(item) if item.is_dir() else item.unlink()
 
 
 def set_aside(path: Path, reason: str) -> None:
@@ -100,6 +118,7 @@ def run(args: argparse.Namespace) -> None:
             subprocess.run([str(args.binary), str(path), *limit], check=True)
             if limit:
                 return
+        prune_block(native)
         source = {**fresh, "checkpoint": final_checkpoint(native)}
         print(json.dumps({"arm": args.arm, "block": block, "final_checkpoint": source["checkpoint"]}), flush=True)
 
