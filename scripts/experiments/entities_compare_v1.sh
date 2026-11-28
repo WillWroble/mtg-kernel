@@ -80,7 +80,10 @@ workflow() {
         ARM_WORKERS[net8]=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
         ARM_WORKERS[entities]=$(( $(nproc) > ARM_WORKERS[net8] + 1 ? $(nproc) - ARM_WORKERS[net8] : 1 ))
     elif [ "$ARMS" = net8 ] || [ "$ARMS" = entities ]; then
-        ARM_WORKERS[$ARMS]=$(nproc)
+        # Collection uses at most one worker per game (10 per update), and
+        # the native driver accepts at most 32; the entities gradient takes
+        # every core on its own.
+        ARM_WORKERS[$ARMS]=$(( $(nproc) < 16 ? $(nproc) : 16 ))
     else
         echo "ARMS must be net8, entities, or both, not $ARMS" >&2
         return 2
