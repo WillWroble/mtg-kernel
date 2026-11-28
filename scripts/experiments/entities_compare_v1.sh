@@ -4,7 +4,8 @@
 #   scripts/experiments/entities_compare_v1.sh ROOT BLOCKS [MAX_HOURS]
 #
 # Builds the binaries, writes both arms' fresh sources once, trains both
-# arms concurrently, each on half the CPUs, for BLOCKS blocks of 1,620 games,
+# arms concurrently for BLOCKS blocks of 1,620 games (net-8 on 2 workers: it
+# costs about a fortieth of the entities net per update; entities on the rest),
 # then, only if both arms finished, plays the final checkpoints against each
 # other (ROOT/eval.json). Rerunning resumes. Everything stops after MAX_HOURS
 # (default 6); on RunPod the pod is then stopped (set STOP_POD=0 to keep it
@@ -19,13 +20,14 @@ stop_pod() {
     fi
 }
 
-# Runs `COMMAND... --arm ARM` for both arms in the background, each under
-# the deadline with its log in ROOT/ARM.log, and waits for each. Fails,
-# naming every failed arm (a timeout included), unless both succeed.
+# Runs `COMMAND... --arm ARM --workers W` for both arms in the background
+# (W from NET8_WORKERS and ENTITIES_WORKERS), each under the deadline with its
+# log in ROOT/ARM.log, and waits for each. Fails, naming every failed arm (a
+# timeout included), unless both succeed.
 run_arms() {
-    local arms=(net8 entities) pids=() i status failed=0
+    local arms=(net8 entities) workers=("$NET8_WORKERS" "$ENTITIES_WORKERS") pids=() i status failed=0
     for i in 0 1; do
-        timeout "$(left)" "$@" --arm "${arms[$i]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
+        timeout "$(left)" "$@" --arm "${arms[$i]}" --workers "${workers[$i]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
         pids+=("$!")
     done
     for i in 0 1; do
@@ -41,9 +43,10 @@ run_arms() {
 
 main() {
     ROOT=$(realpath -m "$1")
-    local blocks=$2 hours=${3:-6} repo workers
+    local blocks=$2 hours=${3:-6} repo
     repo=$(cd "$(dirname "$0")/../.." && pwd)
-    workers=$(( $(nproc) / 2 ))
+    NET8_WORKERS=2
+    ENTITIES_WORKERS=$(( $(nproc) > 3 ? $(nproc) - 2 : 1 ))
     DEADLINE=$(( $(date +%s) + hours * 3600 ))
     trap stop_pod EXIT
 
@@ -61,7 +64,7 @@ main() {
 
     run_arms python3 python/tools/entities_compare_v1.py run \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
-        --workers "$workers" --binary target/release/native_expanded_training_run_v1
+        --binary target/release/native_expanded_training_run_v1
     timeout "$(left)" python3 python/tools/entities_compare_v1.py eval \
         --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
         --workers "$(nproc)" --binary target/release/expanded_deck_training_v1 > "$ROOT/eval.json"
