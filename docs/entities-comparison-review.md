@@ -69,3 +69,23 @@ Fix `9eb5d5f50`: `scripts/experiments/runpod_stop_v1.sh` (shared by launcher and
 On a rerun, seat validation compares episode IDs. These IDs are the same across checkpoint pairs. Reusing an evaluation directory after replacing a training checkpoint can therefore score old games, or combine one old seat with one newly collected seat. Validate the saved collection's learner and opponent pins against the requested pair before reuse. Test two distinct checkpoint pairs with identical panel IDs and verify both reported seats belong to the second pair. [Seat reuse](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/python/tools/entities_compare_v1.py#L123-L139)
 
 Fix `9eb5d5f50`: a complete seat is reused only if its receipt's `source` equals the requested learner and every game's `episode.opponent` equals the requested opponent (both recorded by real collections, checked on a local smoke collection); otherwise it is set aside (`.other-pair-K`) and collected again, and the final validation repeats the check. Check, stub collector recording both: evaluate pair A, replace both arms' final checkpoints with pair B (same panel ids), evaluate again: both seats set aside, and both reported seats' learner and opponents are pair B's. Result: as expected.
+
+## Follow-up review through `1a9179f5c`
+
+Source inspection confirms that seat reuse now checks both model sources and that the installed shutdown helper reports exhausted stop attempts. The bootstrap puts checkout under a timer, but two paths still leave the pod unprotected. The shell checks below used no live pod. The GPU finding is from source inspection.
+
+### Open · High · Failure to download the shutdown helper leaves the pod running
+
+The bootstrap sources a curl process substitution before installing the exit trap. Bash returned success for `source <(exit 22)` and left the function undefined. A failed helper download can therefore allow setup to proceed and leave the trap unable to stop the pod. Provide a shutdown path in the bootstrap itself before network access. Test a failed helper download and assert that setup is skipped and the fallback stop is attempted. [Bootstrap lines 25–38](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1_pod.sh#L25-L38)
+
+### Open · High · Zero remaining seconds disables the setup deadline
+
+The bootstrap rounds the absolute deadline to integer seconds and passes the remainder directly to GNU timeout. A positive subsecond budget such as 0.0001 hours can produce zero remaining seconds. A shell check confirmed that a child sleep runs to completion under `timeout 0s`. Capture the remaining seconds once and require a positive value before spawning setup. Test that setup never starts and the exit trap runs when rounding consumes the budget. [Bootstrap lines 39–58](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1_pod.sh#L39-L58)
+
+### Open · High · Failed GPU checkpoint publication can advance Adam twice on retry
+
+The server mutates the cached input model and optimizer before writing and renaming the next checkpoint. If the volume fills or rename fails, the original SHA still points to advanced weights and moments. A retry against that SHA can silently take a second step. Evict the input state on any failure after mutation or train a private copy and install it after publication. Inject a write failure after the optimizer step, reload the original container, and compare the retry with one clean update. [Server update lines 218–230](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/python/tools/entities_gpu_v1/server.py#L218-L230)
+
+### Open · Medium · The launcher leaves the GPU server running after training
+
+The workflow backgrounds the server without retaining its PID or installing cleanup. On normal completion or an arm failure, a retained pod or local machine can keep the process and its GPU allocations. A rerun unlinks the old socket before starting another server. Capture the PID and terminate and reap it on workflow exit. Test successful and failed arms with a stub server and confirm the child exits in both cases. [Launcher lines 104–129](https://github.com/WillWroble/mtg-kernel/blob/1a9179f5c/scripts/experiments/entities_compare_v1.sh#L104-L129)
