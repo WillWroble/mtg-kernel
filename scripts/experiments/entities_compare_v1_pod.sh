@@ -49,8 +49,11 @@ setup() {
     if [ ! -d "$REPO/.git" ]; then
         git clone https://github.com/WillWroble/mtg-kernel "$REPO"
     fi
+    # One bootstrap runs per volume, so a lock left by a container killed
+    # mid-checkout (an outage or a restart) is stale.
+    rm -f "$REPO/.git/index.lock"
     git -C "$REPO" fetch origin "$COMMIT"
-    git -C "$REPO" checkout --detach "$COMMIT"
+    git -C "$REPO" checkout --force --detach "$COMMIT"
 }
 timeout --kill-after=60 "$(left)s" bash -c "set -euo pipefail; $(declare -f setup); REPO=$REPO COMMIT=$COMMIT setup"
 export PATH="$HOME/.cargo/bin:$PATH"
