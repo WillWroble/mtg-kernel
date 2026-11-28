@@ -1,7 +1,8 @@
 """The GPU server end to end on any device, without Rust: a small container,
 a load, concurrent scores (which must batch and agree with a direct
-forward), a wrong-state refusal, and one training step whose container
-round-trips with its step incremented.
+forward), a wrong-state refusal, one training step whose container
+round-trips with its step incremented, and a failed publication that a retry
+does not step twice.
 
     python server_check.py [--device cuda]
 """
@@ -104,10 +105,23 @@ def main() -> int:
                    ("candidates_offsets", "<u4", offsets("candidates"))]
         rows = [{"group": k // 2, "first": k % 2 == 0, "selected": k % 2, "advantage": 0.5 - k / 8,
                  "value_target": 0.3} for k in range(len(graphs))]
+        def train(out: Path) -> dict:
+            return ask(path, {"op": "train", "state": sha, "container_out": str(out), "lr": 1e-3,
+                              "value_coefficient": 0.5, "seed": 7, "groups": 4, "rows": rows}, packed)
+        load = lambda: ask(path, {"op": "load", "state": sha}, [("container", "u1", np.frombuffer(raw, np.uint8))])
+        # Publication fails after the step (no such directory): the stepped
+        # state must be dropped, so the retry reloads and steps once.
+        failed = train(Path(tmp) / "missing" / "next.bin")
+        checks["a failed publication is an error and drops the state"] = (
+            "error" in failed and ask(path, {"op": "held", "state": sha}, [])["held"] is False)
+        load()
         out = Path(tmp) / "next.bin"
-        trained = ask(path, {"op": "train", "state": sha, "container_out": str(out), "lr": 1e-3,
-                             "value_coefficient": 0.5, "seed": 7, "groups": 4, "rows": rows}, packed)
+        trained = train(out)
         new = out.read_bytes()
+        load()
+        clean = server.read_container(train(Path(tmp) / "clean.bin") and (Path(tmp) / "clean.bin").read_bytes())
+        checks["the retry equals a clean update"] = clean[1] == 1 and all(
+            np.allclose(a, b, rtol=1e-5, atol=1e-7) for a, b in zip(clean[2:], server.read_container(new)[2:]))
         config, step, values, m, v = server.read_container(new)
         checks["train writes the next container, step 1"] = (
             "error" not in trained and step == 1

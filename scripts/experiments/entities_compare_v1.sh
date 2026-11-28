@@ -109,6 +109,9 @@ workflow() {
         fi
         rm -f "$ROOT/entities.sock"
         python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/entities.sock" > "$ROOT/server.log" 2>&1 &
+        local server=$!
+        # shellcheck disable=SC2064 # the PID is fixed now
+        trap "status=\$?; kill $server 2> /dev/null; wait $server 2> /dev/null || true; exit \$status" EXIT
         local _
         for _ in $(seq 120); do
             [ -S "$ROOT/entities.sock" ] && break

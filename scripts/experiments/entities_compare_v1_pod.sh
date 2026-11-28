@@ -22,8 +22,11 @@ REPO=/workspace/mtg-kernel
 exec >> /workspace/compare.log 2>&1
 echo "== $(date -u) start: commit $COMMIT, ${ARMS:-net8 entities}, $BLOCKS blocks, $MAX_HOURS h"
 
-# shellcheck source=runpod_stop_v1.sh
-source <(curl -fsSL --max-time 60 "$RAW/runpod_stop_v1.sh")
+# A minimal stop until the full helper (bounded retries, API fallback) is
+# fetched, so a failed fetch still stops the pod.
+stop_pod() {
+    [ -z "${RUNPOD_POD_ID:-}" ] || timeout 60 runpodctl stop pod "$RUNPOD_POD_ID"
+}
 finish() {
     local status=$1
     if [ "$status" != 0 ] && [ "$GRACE" -gt 0 ]; then
@@ -36,6 +39,8 @@ finish() {
     exit "$status"
 }
 trap 'finish $?' EXIT
+helper=$(curl -fsSL --max-time 60 "$RAW/runpod_stop_v1.sh")
+eval "$helper"
 deadline=$(awk -v h="$MAX_HOURS" -v now="$(date +%s)" 'BEGIN { if (!(h + 0 > 0)) exit 1; printf "%d", now + h * 3600 }') || {
     echo "MAX_HOURS must be positive, not $MAX_HOURS"
     exit 2
@@ -55,7 +60,12 @@ setup() {
     git -C "$REPO" fetch origin "$COMMIT"
     git -C "$REPO" checkout --force --detach "$COMMIT"
 }
-timeout --kill-after=60 "$(left)s" bash -c "set -euo pipefail; $(declare -f setup); REPO=$REPO COMMIT=$COMMIT setup"
+budget=$(left)
+if [ "$budget" -le 0 ]; then
+    echo "no time left for setup"
+    exit 2
+fi
+timeout --kill-after=60 "${budget}s" bash -c "set -euo pipefail; $(declare -f setup); REPO=$REPO COMMIT=$COMMIT setup"
 export PATH="$HOME/.cargo/bin:$PATH"
 STOP_POD=0 "$REPO/scripts/experiments/entities_compare_v1.sh" /workspace/compare "$BLOCKS" \
     "$(awk -v s="$(left)" 'BEGIN { printf "%.6f", s / 3600 }')"

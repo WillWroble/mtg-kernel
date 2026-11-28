@@ -191,45 +191,56 @@ def dropout_masks(graphs: list[dict], rows: list[dict], config: Config, seed: in
 
 def train(model: Model, header: dict, arrays: dict) -> dict:
     with model.lock:
-        held = model.get(header["state"])
-        net, config, opt = held.net, held.net.c, held.opt
-        offsets = {name: arrays[name + "_offsets"].astype(np.int64) for name in ("nodes", "edges", "candidates")}
-        graphs = []
-        for k in range(len(offsets["nodes"]) - 1):
-            n0, n1 = offsets["nodes"][k:k + 2]
-            e0, e1 = offsets["edges"][k:k + 2]
-            c0, c1 = offsets["candidates"][k:k + 2]
-            graphs.append({"node_type": arrays["node_type"][n0:n1], "leaf_row": arrays["leaf_row"][n0:n1],
-                           "leaf_value": arrays["leaf_value"][n0:n1],
-                           "edges": arrays["edges"][3 * e0:3 * e1].reshape(-1, 3),
-                           "candidates": arrays["candidates"][c0:c1]})
-        rows, batch = header["rows"], header["groups"]
-        masks = dropout_masks(graphs, rows, config, header["seed"])
-        opt.zero_grad(set_to_none=True)
-        policy_term = value_term = 0.0
-        coefficient = header["value_coefficient"]
-        for lo in range(0, len(graphs), TRAIN_BATCH):
-            hi = min(lo + TRAIN_BATCH, len(graphs))
-            policy, value = gae_loss(net, plan(graphs[lo:hi], config, model.device, masks[lo:hi]), rows[lo:hi], batch)
-            (policy + coefficient * value).backward()
-            policy_term, value_term = policy_term + policy.item(), value_term + value.item()
-        for group in opt.param_groups:
-            group["lr"] = header["lr"]
-        opt.step()
-        state = opt.state[net.flat]
-        held.step += 1
-        raw = write_container(config, held.step, net.flat.detach().cpu().numpy(),
-                              state["exp_avg"].cpu().numpy(), state["exp_avg_sq"].cpu().numpy())
-        out = Path(header["container_out"])
-        partial = out.with_name(out.name + ".partial")
-        partial.write_bytes(raw)
-        partial.replace(out)
-        # The trained state replaces the one it came from (now stale).
-        model.states.pop(header["state"])
-        sha = hashlib.sha256(raw).hexdigest()
-        model.put(sha, held)
-        return {"state": sha, "policy_term": policy_term, "value_term": value_term,
-                "loss": policy_term + coefficient * value_term}
+        try:
+            return train_held(model, header, arrays)
+        except Exception:
+            # The held state may already be stepped: drop it, so a retry
+            # reloads the named container instead of stepping twice.
+            model.states.pop(header["state"], None)
+            raise
+
+
+def train_held(model: Model, header: dict, arrays: dict) -> dict:
+    """One update of the held ``header["state"]`` (under ``model.lock``)."""
+    held = model.get(header["state"])
+    net, config, opt = held.net, held.net.c, held.opt
+    offsets = {name: arrays[name + "_offsets"].astype(np.int64) for name in ("nodes", "edges", "candidates")}
+    graphs = []
+    for k in range(len(offsets["nodes"]) - 1):
+        n0, n1 = offsets["nodes"][k:k + 2]
+        e0, e1 = offsets["edges"][k:k + 2]
+        c0, c1 = offsets["candidates"][k:k + 2]
+        graphs.append({"node_type": arrays["node_type"][n0:n1], "leaf_row": arrays["leaf_row"][n0:n1],
+                       "leaf_value": arrays["leaf_value"][n0:n1],
+                       "edges": arrays["edges"][3 * e0:3 * e1].reshape(-1, 3),
+                       "candidates": arrays["candidates"][c0:c1]})
+    rows, batch = header["rows"], header["groups"]
+    masks = dropout_masks(graphs, rows, config, header["seed"])
+    opt.zero_grad(set_to_none=True)
+    policy_term = value_term = 0.0
+    coefficient = header["value_coefficient"]
+    for lo in range(0, len(graphs), TRAIN_BATCH):
+        hi = min(lo + TRAIN_BATCH, len(graphs))
+        policy, value = gae_loss(net, plan(graphs[lo:hi], config, model.device, masks[lo:hi]), rows[lo:hi], batch)
+        (policy + coefficient * value).backward()
+        policy_term, value_term = policy_term + policy.item(), value_term + value.item()
+    for group in opt.param_groups:
+        group["lr"] = header["lr"]
+    opt.step()
+    state = opt.state[net.flat]
+    held.step += 1
+    raw = write_container(config, held.step, net.flat.detach().cpu().numpy(),
+                          state["exp_avg"].cpu().numpy(), state["exp_avg_sq"].cpu().numpy())
+    out = Path(header["container_out"])
+    partial = out.with_name(out.name + ".partial")
+    partial.write_bytes(raw)
+    partial.replace(out)
+    # The trained state replaces the one it came from (now stale).
+    model.states.pop(header["state"])
+    sha = hashlib.sha256(raw).hexdigest()
+    model.put(sha, held)
+    return {"state": sha, "policy_term": policy_term, "value_term": value_term,
+            "loss": policy_term + coefficient * value_term}
 
 
 def serve(path: str, device: str, max_batch: int, wait: float) -> None:
