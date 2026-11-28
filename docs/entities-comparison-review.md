@@ -47,3 +47,19 @@ Fix `894ba47e2`: `main` reruns the script's whole workflow (build, sources, arms
 The comparison previously wrote the collection worker count into `preparation_workers`. It now writes 1 only for new configs. An unfinished entities block created with multiple workers keeps its old config on retry, while the new updater explicitly rejects prepared updates. Detect this before collection and offer a supported restart from the last completed block with a fresh config and output directory. Test with an unfinished pre-change block configured for two preparation workers. [Config reuse](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/python/tools/entities_compare_v1.py#L73-L84) · [Update validation](https://github.com/WillWroble/mtg-kernel/blob/2cc350372/mtg-kernel/src/expanded_deck_training_v1/e_learner_v1.rs#L429-L436)
 
 Fix `894ba47e2`: before collecting an unfinished block, `run` reads its existing config; if it asks for prepared updates (`preparation_workers` other than 1), the config and the block's output directory are set aside (`.stale-K`) and the block restarts from its starting checkpoint with a fresh config. Finished blocks are kept. Check, with a stub native driver: an unfinished block-1 config with two preparation workers and a partial output directory: the restart is logged, both set aside, and the driver ran the fresh config with one preparation worker. Result: as expected. No pod run predates the change, so no real run was affected.
+
+## Follow-up review through `6692ad5c6`
+
+Confirmed in source that `894ba47e2` checks the complete seat ID list before atomic report publication, sets aside incompatible unfinished configs, and wraps the inner workflow in a deadline. A fresh stubbed shell check confirmed zero seconds exits 2. The implementer's regression results above cover the original cases.
+
+### Open · High · Bootstrap can leave a billed pod running
+
+The new pod entry point installs Rust and clones, fetches and checks out the repository before the inner launcher arms its deadline and exit trap. A failed fetch (for example an unavailable commit) exits without attempting to stop the pod. A stalled install or clone can consume the whole lease before the timer starts. Arm the stop guard and one absolute deadline at pod entry, then pass the remaining budget into the launcher. With a fake stop command, test a failed fetch and a stalled setup step. [Bootstrap](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/scripts/experiments/entities_compare_v1_pod.sh#L17-L29)
+
+### Open · High · Failed pod shutdown is silently reported as successful
+
+With stubbed commands returning 1 from runpodctl and 22 from curl, the real `stop_pod` returned 0. The API fallback also accepts an HTTP 200 response carrying GraphQL errors. Bound the stop attempts, validate the returned pod ID, and surface an explicit shutdown failure in the log and launcher status when both methods fail. Test rejected requests and a 200 response containing only errors. [Stop routine](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/scripts/experiments/entities_compare_v1.sh#L17-L29)
+
+### Open · Medium · Evaluation can reuse a complete seat from a different checkpoint
+
+On a rerun, seat validation compares episode IDs. These IDs are the same across checkpoint pairs. Reusing an evaluation directory after replacing a training checkpoint can therefore score old games, or combine one old seat with one newly collected seat. Validate the saved collection's learner and opponent pins against the requested pair before reuse. Test two distinct checkpoint pairs with identical panel IDs and verify both reported seats belong to the second pair. [Seat reuse](https://github.com/WillWroble/mtg-kernel/blob/6692ad5c6/python/tools/entities_compare_v1.py#L123-L139)
