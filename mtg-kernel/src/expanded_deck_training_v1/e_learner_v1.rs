@@ -582,44 +582,50 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::expanded_deck_training_v1::s_update_fixture_v1 as fixture;
-    use crate::expanded_deck_training_v1::{
-        execute_v1, sha, CheckpointRecordFormatV1, ExpandedTrainingCommandV1, UpdateBackwardExecutionV1,
+/// The engineering smoke run: a fresh lineage under `root` (a synthetic
+/// FlatV4 net-8 shell and the P2-1 entities net) collects one game against
+/// itself and one against net-8 (Affinity vs Terror), updates, resumes from
+/// the checkpoint, `rounds` times. Returns each update's receipt.
+pub fn smoke_v1(root: &std::path::Path, rounds: u64) -> Result<Vec<Value>, String> {
+    use super::s_update_fixture_v1 as fixture;
+    use super::{execute_v1, sha, CheckpointRecordFormatV1, ExpandedTrainingCommandV1, UpdateBackwardExecutionV1};
+    fs::create_dir_all(root).map_err(err)?;
+    let root = root.canonicalize().map_err(err)?;
+    let shell = fixture::net8_source_v1(&root)?;
+    let bytes = initial_e_state_v1(1);
+    let path = root.join("e0.bin");
+    fs::write(&path, &bytes).map_err(err)?;
+    let source = ExpandedModelSourceV1 {
+        e_learner: Some(Box::new(ELearnerSourceV1 {
+            schema: E_LEARNER_SOURCE_SCHEMA_V1.into(),
+            initial: PinnedFileV1 { path, sha256: sha(&bytes) },
+        })),
+        ..shell.clone()
     };
-
-    fn on_large_stack(body: fn()) {
-        let run = std::thread::Builder::new().stack_size(64 << 20).spawn(body).unwrap();
-        if let Err(payload) = run.join() {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
-    fn collect(source: &ExpandedModelSourceV1, seed: u64, out: std::path::PathBuf) -> Vec<PinnedFileV1> {
-        let net8 = ExpandedModelSourceV1 { e_learner: None, checkpoint: None, ..source.clone() };
-        let episodes = vec![
-            fixture::episode_v1("e-self", seed, None).unwrap(),
-            fixture::episode_v1("e-vs-net8", seed + 1, Some(net8)).unwrap(),
-        ];
+    let (_, identity) = load_inference_v1(&source)?;
+    ensure(identity.adam_step == 0, "a fresh lineage starts at step 0")?;
+    let mut current = source.clone();
+    let mut before = identity.state_sha256;
+    let mut receipts = Vec::new();
+    for round in 0..rounds {
+        let seed = 2_026_112_800 + 10 * round;
         let collection = execute_v1(ExpandedTrainingCommandV1::Collect {
-            source: source.clone(),
-            episodes,
+            source: current.clone(),
+            episodes: vec![
+                fixture::episode_v1("e-self", seed, None)?,
+                fixture::episode_v1("e-vs-net8", seed + 1, Some(shell.clone()))?,
+            ],
             max_non_natural_episode_fraction: 0.0,
             collection_sampler: CollectionSamplerV1::Legacy,
             training_math: TrainingMathV1::PlatformLibm,
             ex1: None,
-            output_directory: out,
-        })
-        .unwrap();
-        serde_json::from_value(collection["trajectories"].clone()).unwrap()
-    }
-
-    fn update(source: &ExpandedModelSourceV1, trajectories: Vec<PinnedFileV1>, out: std::path::PathBuf) -> Value {
-        execute_v1(ExpandedTrainingCommandV1::Update {
+            output_directory: root.join(format!("collect-{round}")),
+        })?;
+        let trajectories: Vec<PinnedFileV1> =
+            serde_json::from_value(collection["trajectories"].clone()).map_err(err)?;
+        let updated = execute_v1(ExpandedTrainingCommandV1::Update {
             card_semantics: None,
-            source: source.clone(),
+            source: current.clone(),
             trajectories,
             learning_rate: 1.0e-4,
             value_coefficient: 0.5,
@@ -629,52 +635,30 @@ mod tests {
             line_b: None,
             training_math: TrainingMathV1::PlatformLibm,
             record_format: CheckpointRecordFormatV1::V1,
-            output_directory: out,
-        })
-        .unwrap()
+            output_directory: root.join(format!("update-{round}")),
+        })?;
+        ensure(
+            updated["adam_step"] == round + 1
+                && updated["before_state_sha256"] == before
+                && updated["loss"].as_f64().is_some_and(f64::is_finite),
+            "entities update receipt is not the expected step",
+        )?;
+        let checkpoint: PinnedFileV1 = serde_json::from_value(updated["checkpoint"].clone()).map_err(err)?;
+        current = ExpandedModelSourceV1 { checkpoint: Some(checkpoint), ..source.clone() };
+        let (_, after) = load_inference_v1(&current)?;
+        ensure(
+            after.state_sha256 == updated["after_state_sha256"] && after.state_sha256 != before,
+            "the resumed state is not the update's",
+        )?;
+        before = after.state_sha256;
+        receipts.push(updated);
     }
+    Ok(receipts)
+}
 
-    /// Collects against itself and net-8, updates, resumes from the
-    /// checkpoint, and does it again.
-    #[test]
-    fn entities_learner_collects_updates_and_resumes() {
-        on_large_stack(|| {
-            let root = std::env::temp_dir().join(format!("e-learner-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            let root = root.canonicalize().unwrap();
-            let shell = fixture::net8_source_v1(&root).unwrap();
-            let bytes = initial_e_state_v1(1);
-            let path = root.join("e0.bin");
-            fs::write(&path, &bytes).unwrap();
-            let source = ExpandedModelSourceV1 {
-                e_learner: Some(Box::new(ELearnerSourceV1 {
-                    schema: E_LEARNER_SOURCE_SCHEMA_V1.into(),
-                    initial: PinnedFileV1 { path, sha256: sha(&bytes) },
-                })),
-                ..shell
-            };
-            let (_, identity) = load_inference_v1(&source).unwrap();
-            assert_eq!(identity.adam_step, 0);
-
-            let mut current = source.clone();
-            let mut before = identity.state_sha256;
-            for round in 0..2u64 {
-                let trajectories = collect(&current, 2_026_112_800 + 10 * round, root.join(format!("collect-{round}")));
-                let updated = update(&current, trajectories, root.join(format!("update-{round}")));
-                eprintln!("round {round}: {}", updated);
-                assert_eq!(updated["adam_step"], round + 1);
-                assert_eq!(updated["before_state_sha256"], before);
-                assert!(updated["loss"].as_f64().unwrap().is_finite());
-                let checkpoint: PinnedFileV1 = serde_json::from_value(updated["checkpoint"].clone()).unwrap();
-                current = ExpandedModelSourceV1 { checkpoint: Some(checkpoint), ..source.clone() };
-                let (_, after) = load_inference_v1(&current).unwrap();
-                assert_eq!(after.state_sha256, updated["after_state_sha256"]);
-                assert_ne!(after.state_sha256, before);
-                before = after.state_sha256;
-            }
-        });
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn container_round_trips() {
