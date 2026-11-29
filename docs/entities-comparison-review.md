@@ -117,3 +117,15 @@ Fix `d6ec2485e`: the trap's `kill` is `|| true` too, so an exited server leaves 
 ## Follow-up review through `49ecc84513`
 
 Both findings from the preceding review are resolved in `d6ec2485e2`. Source inspection confirms the selected driver now checks its own saved manifest. A resume refusal triggers one fresh attempt, while other driver failures propagate. The GPU cleanup trap now preserves the workflow status even when the server has already exited. The runtime checks recorded above are the implementer’s. No new findings in this diff.
+
+## Follow-up review through `7b20058608`
+
+All 11 tests in `test_nine_deck_baseline_v1.py` passed, including the block-21 schedule check. Source review of the milestone launcher found two issues.
+
+### Open · High · A milestone report can describe an obsolete checkpoint pair
+
+The launcher skips evaluation whenever the milestone report has nonzero size. If either arm's checkpoint is replaced under the same root, the report from the previous pair survives and the evaluator never reaches its existing pair checks. Invoke the evaluator for each milestone and reuse validated seat collections, or store and verify both checkpoint pins before skipping. Test replacing one checkpoint while retaining the report and seat directories. [Milestone evaluation](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L132-L140)
+
+### Open · Medium · Starting the next milestone erases the previous training logs
+
+Each call to `run_arms` truncates both arm logs. With two or more evaluation milestones, the second launch erases the first milestone's training and restart diagnostics during the same invocation. Append a milestone heading and output, or use a distinct log per arm and milestone. Check that messages from two successive milestones are both retained. [Log redirection](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L56-L60) · [Milestone loop](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L132-L135)
