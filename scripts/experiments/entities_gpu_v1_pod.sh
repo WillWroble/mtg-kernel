@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# A RunPod pod's start command for the entities GPU experiments:
+#
+#   curl -fsSL https://raw.githubusercontent.com/WillWroble/mtg-kernel/COMMIT/scripts/experiments/entities_gpu_v1_pod.sh \
+#       | bash -s COMMIT MAX_HOURS STAGE...
+#
+# Within MAX_HOURS: installs Rust if missing, checks out COMMIT, builds, and
+# runs each STAGE in order:
+#   bench  plays a two-game entities smoke for real graphs, dumps them as a
+#          parity fixture, checks GPU parity, and benchmarks scoring by batch
+#          size (python/tools/entities_gpu_v1/bench.py);
+#   wide   collects and trains the first 160 games of block 1 three ways and
+#          times each: CPU, 10 games per update (the comparison's recipe);
+#          GPU server, 160 games in one update on 160 threads; and GPU, 320
+#          games in one update on 320 threads (wide_v1.py; seconds per game
+#          in wide.jsonl).
+# Results and this log are under /workspace/bench (serve them on port 8000
+# to read them). The pod then stays up for reading until MAX_HOURS from the
+# start, and is stopped.
+set -euo pipefail
+COMMIT=$1
+MAX_HOURS=$2
+shift 2
+STAGES="$*"
+OUT=/workspace/bench
+REPO=/workspace/mtg-kernel
+mkdir -p "$OUT"
+exec >> "$OUT/log" 2>&1
+echo "== $(date -u) start: commit $COMMIT, $MAX_HOURS h, stages $STAGES"
+stop_pod() {
+    [ -z "${RUNPOD_POD_ID:-}" ] || timeout 60 runpodctl stop pod "$RUNPOD_POD_ID"
+}
+trap 'echo "== $(date -u) exit $?"; stop_pod' EXIT
+deadline=$(( $(date +%s) + ${MAX_HOURS%.*} * 3600 ))
+
+bench() {
+    rm -rf "$OUT/smoke"
+    mkdir -p "$OUT/smoke"
+    target/release/entities_init_v1 smoke "$OUT/smoke" 1 > /dev/null
+    target/release/entities_init_v1 parity "$OUT/smoke/collect-0/episode-0001.json" "$OUT/fixture" 100000
+    cd python/tools/entities_gpu_v1
+    python3 parity_check.py "$OUT/fixture" --device cuda | tee "$OUT/parity.json"
+    python3 bench.py "$OUT/fixture" --device cuda | tee "$OUT/bench-cuda.jsonl"
+    python3 bench.py "$OUT/fixture" --device cpu --batches 1,10,100 --reps 5 | tee "$OUT/bench-cpu.jsonl"
+    cd "$REPO"
+}
+
+# One timed run of the first 160 (or MERGE * 10) games of block 1 from a
+# fresh entities source: NAME MERGE WORKERS UPDATES [ENV...].
+wide_run() {
+    local name=$1 merge=$2 workers=$3 updates=$4 start
+    shift 4
+    rm -rf "$OUT/wide/$name"
+    python3 python/tools/entities_gpu_v1/wide_v1.py --sources "$OUT/wide/sources.json" --merge "$merge" \
+        --workers "$workers" --updates "$updates" --out "$OUT/wide/$name.json" --output-directory "$OUT/wide/$name"
+    start=$(date +%s%N)
+    env "$@" target/release/native_expanded_training_run_v1 "$OUT/wide/$name.json" > "$OUT/wide/$name.log" 2>&1
+    python3 -c "import json,sys; s=int(sys.argv[2]) / 1e9; g=int(sys.argv[3]); print(json.dumps({'run': sys.argv[1], 'games': g, 'cpus': int(sys.argv[4]), 'seconds': round(s, 1), 'seconds_per_game': round(s / g, 3)}))" \
+        "$name" "$(( $(date +%s%N) - start ))" "$(( merge * updates * 10 ))" "$(nproc)" | tee -a "$OUT/wide.jsonl"
+}
+
+wide() {
+    mkdir -p "$OUT/wide"
+    [ -s "$OUT/wide/sources.json" ] || target/release/entities_init_v1 sources "$OUT/wide/sources" 1 > "$OUT/wide/sources.json"
+    rm -f "$OUT/wide.jsonl" "$OUT/wide/entities.sock"
+    python3 python/tools/entities_gpu_v1/server.py --socket "$OUT/wide/entities.sock" --max-batch 1024 > "$OUT/wide/server.log" 2>&1 &
+    local server=$! _
+    for _ in $(seq 120); do [ -S "$OUT/wide/entities.sock" ] && break; sleep 1; done
+    wide_run cpu-10 1 10 16
+    wide_run gpu-160 16 160 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
+    wide_run gpu-320 32 320 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
+    kill "$server" || true
+}
+
+work() {
+    if ! command -v cargo > /dev/null; then
+        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+    fi
+    export PATH="$HOME/.cargo/bin:$PATH"
+    [ -d "$REPO/.git" ] || git clone https://github.com/WillWroble/mtg-kernel "$REPO"
+    git -C "$REPO" fetch origin "$COMMIT"
+    git -C "$REPO" checkout --force --detach "$COMMIT"
+    cd "$REPO"
+    CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo build --release --locked -p mtg-kernel --bin entities_init_v1 --bin native_expanded_training_run_v1
+    local stage
+    for stage in $STAGES; do
+        echo "== $(date -u) stage $stage"
+        "$stage"
+    done
+    echo "== $(date -u) done"
+}
+timeout "$(( deadline - $(date +%s) ))" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f bench wide_run wide work); work"
+left=$(( deadline - $(date +%s) ))
+[ "$left" -le 0 ] || sleep "$left"
