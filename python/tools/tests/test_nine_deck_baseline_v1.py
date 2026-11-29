@@ -52,9 +52,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(set(train) & {row["seed"] for row in seeds["dev"]})
 
     def test_rejects_unknown_run_and_block(self):
-        for args in (("r7", 1), ("r1", 0), ("r1", 21)):
+        for args in (("r7", 1), ("r1", 0), ("r1", 1.0)):
             with self.assertRaises(ValueError):
                 ndb.block_units(*args)
+
+    def test_blocks_past_the_baseline_continue_the_schedule(self):
+        seeds = {ndb.unit_seed("r1", block, 0, 0, 0) for block in (1, 20, 21, 40)}
+        self.assertEqual(len(seeds), 4)
+        self.assertEqual(len(ndb.block_units("r1", 21)), ndb.UPDATES_PER_BLOCK)
 
     def test_block_config_episodes(self):
         with tempfile.TemporaryDirectory() as temp:

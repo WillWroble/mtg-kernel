@@ -37,7 +37,7 @@ from phase1_breadth_v1.catalog_v1 import canonical_zones, digest, to_native
 
 PREFIX = "nine-deck-baseline-v1"
 RUNS = tuple(f"r{index}" for index in range(1, 7))
-BLOCKS = 20
+BLOCKS = 20  # the baseline's length; a block past it continues the same schedule
 DECKS = 9
 REPEATS = 10
 UNITS_PER_UPDATE = 5
@@ -60,7 +60,7 @@ def key_bytes(parts: list) -> bytes:
 
 
 def check_unit(run: str, block: int, own: int, other: int, repeat: int) -> None:
-    if run not in RUNS or type(block) is not int or not 1 <= block <= BLOCKS:
+    if run not in RUNS or type(block) is not int or block < 1:
         raise ValueError(f"unknown run or block: {run!r} {block!r}")
     for value, bound in ((own, DECKS), (other, DECKS), (repeat, REPEATS)):
         if type(value) is not int or not 0 <= value < bound:

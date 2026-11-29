@@ -6,12 +6,13 @@
 # Builds the binaries, writes both arms' fresh sources once, trains both
 # arms concurrently for BLOCKS blocks of 1,620 games (an entities iteration
 # costs about five net-8 iterations, so net-8 gets a fifth of the CPUs),
-# then, only if both arms finished, plays the final checkpoints against each
-# other (ROOT/eval.json, written only for the complete panel). Rerunning
-# resumes. The whole workflow, setup included, runs under one deadline of
-# MAX_HOURS (default 6, must be positive); when it ends, for any reason, the
-# pod is stopped on RunPod (set STOP_POD=0 to keep it running), so a
-# forgotten run cannot keep billing.
+# and, every EVAL_EVERY blocks (default BLOCKS), once both arms reach it,
+# plays their checkpoints against each other (ROOT/eval-block-NN.json,
+# written only for the complete panel; BLOCKS must be a multiple of
+# EVAL_EVERY). Rerunning resumes. The whole workflow, setup included, runs
+# under one deadline of MAX_HOURS (default 6, must be positive); when it
+# ends, for any reason, the pod is stopped on RunPod (set STOP_POD=0 to keep
+# it running), so a forgotten run cannot keep billing.
 #
 # ARMS (default "net8 entities") picks the arms this pod trains; a pod with
 # one arm gives it every CPU and skips the evaluation, which needs both.
@@ -123,13 +124,21 @@ workflow() {
         fi
         export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
     fi
-    run_arms python3 python/tools/entities_compare_v1.py run \
-        --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
-        --binary target/release/native_expanded_training_run_v1
-    [ "$ARMS" = "net8 entities" ] || return 0
-    python3 python/tools/entities_compare_v1.py eval \
-        --sources "$ROOT/sources.json" --blocks "$blocks" --root "$ROOT" \
-        --workers "$(nproc)" --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval.json"
+    local every=${EVAL_EVERY:-$blocks} mark
+    if (( every < 1 || blocks % every )); then
+        echo "BLOCKS ($blocks) must be a multiple of EVAL_EVERY ($every)" >&2
+        return 2
+    fi
+    for (( mark = every; mark <= blocks; mark += every )); do
+        run_arms python3 python/tools/entities_compare_v1.py run \
+            --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
+            --binary target/release/native_expanded_training_run_v1
+        [ "$ARMS" = "net8 entities" ] || continue
+        [ -s "$ROOT/eval-block-$(printf %02d "$mark").json" ] && continue
+        python3 python/tools/entities_compare_v1.py eval \
+            --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
+            --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval-block-$(printf %02d "$mark").json"
+    done
 }
 
 main() {
