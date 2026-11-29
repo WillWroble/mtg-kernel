@@ -122,10 +122,13 @@ Both findings from the preceding review are resolved in `d6ec2485e2`. Source ins
 
 All 11 tests in `test_nine_deck_baseline_v1.py` passed, including the block-21 schedule check. Source review of the milestone launcher found two issues.
 
-### Open · High · A milestone report can describe an obsolete checkpoint pair
+### Fixed · High · A milestone report can describe an obsolete checkpoint pair
 
 The launcher skips evaluation whenever the milestone report has nonzero size. If either arm's checkpoint is replaced under the same root, the report from the previous pair survives and the evaluator never reaches its existing pair checks. Invoke the evaluator for each milestone and reuse validated seat collections, or store and verify both checkpoint pins before skipping. Test replacing one checkpoint while retaining the report and seat directories. [Milestone evaluation](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L132-L140)
 
-### Open · Medium · Starting the next milestone erases the previous training logs
+### Fixed · Medium · Starting the next milestone erases the previous training logs
 
 Each call to `run_arms` truncates both arm logs. With two or more evaluation milestones, the second launch erases the first milestone's training and restart diagnostics during the same invocation. Append a milestone heading and output, or use a distinct log per arm and milestone. Check that messages from two successive milestones are both retained. [Log redirection](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L56-L60) · [Milestone loop](https://github.com/WillWroble/mtg-kernel/blob/7b20058608/scripts/experiments/entities_compare_v1.sh#L132-L135)
+
+Fix `d38b96cc5`: the launcher runs the evaluator at every milestone, with no skip on an existing report, so the evaluator's checks decide. Seat collections of the same checkpoint pair are reused, and a seat of any other pair is set aside and collected again (`same_pair`, unchanged). Each arm's log is appended under a heading per milestone launch instead of being truncated. Check: launcher stubs (cargo, and python3 recording each call and writing the report), 40 blocks with `EVAL_EVERY=20`, run twice. Both passes call the evaluator for blocks 20 and 40, so the rerun reaches the pair checks with both reports present, and each arm log keeps all four milestone outputs. `EVAL_EVERY=15` with 40 blocks exits 2 before training. Result: as expected. The live pod (`n2a27n5rpnrq5z`) still runs `7b20058608`. It is not restarted for this; the fixes apply at its next launch.
+
