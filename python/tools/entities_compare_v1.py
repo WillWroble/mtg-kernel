@@ -37,6 +37,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import nine_deck_baseline_v1 as ndb
@@ -91,15 +92,39 @@ def set_aside(path: Path, reason: str) -> None:
     path.rename(path.with_name(f"{path.name}.{reason}-{k}"))
 
 
+REFUSED_RESUME = "resume plan or implementation differs"
+
+
+def resumed(command: list[str]) -> bool:
+    """Runs the native driver, passing its stderr through. False if it
+    refused to resume (its plan binds the build's commit, tree and config);
+    any other failure raises."""
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as process:
+        refused = False
+        for line in process.stderr:
+            sys.stderr.write(line)
+            refused = refused or REFUSED_RESUME in line
+    if process.returncode and refused:
+        return False
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return True
+
+
+def restart(arm: str, block: int, path: Path, native: Path, reason: str) -> None:
+    """Sets an unfinished block's config and run aside, so it starts over."""
+    print(json.dumps({"arm": arm, "block": block, "restart": reason}), flush=True)
+    set_aside(path, "stale")
+    if native.exists():
+        set_aside(native, "stale")
+
+
 def run(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
     fresh, fixed = sources[args.arm], sources["net8"]
     root = args.root.resolve() / args.arm
     root.mkdir(parents=True, exist_ok=True)
     decks = Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-    # The native driver's plan binds the commit it was built from on resume.
-    commit = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
-                            check=True, capture_output=True, text=True).stdout.strip()
     source = fresh
     for block in range(1, args.blocks + 1):
         native = root / f"block-{block:02d}"
@@ -108,24 +133,23 @@ def run(args: argparse.Namespace) -> None:
             # An unfinished block this run cannot resume restarts from its
             # starting checkpoint with a fresh config: one asking for prepared
             # updates (refused since the entities update stopped replaying),
-            # one with another worker count, or one started from another
-            # commit (the native driver binds both on resume).
+            # one with another worker count, or one the driver refuses to
+            # resume (started by a build of another commit or tree).
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-            plan = native / "run.json"
-            started = json.loads(plan.read_text(encoding="utf-8"))["git_commit"] if plan.exists() else commit
             if old is not None and (old.get("preparation_workers", 1) != 1
-                                    or old.get("collection_workers", 1) != args.workers or started != commit):
-                print(json.dumps({"arm": args.arm, "block": block, "restart": "incompatible config or commit"}),
-                      flush=True)
-                set_aside(path, "stale")
-                if native.exists():
-                    set_aside(native, "stale")
-            if not path.exists():
-                config = block_config(source, fixed, block, decks, args.workers, native)
-                path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
-            print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
+                                    or old.get("collection_workers", 1) != args.workers):
+                restart(args.arm, block, path, native, "incompatible config")
             limit = [] if args.max_new_iterations is None else ["--max-new-iterations", str(args.max_new_iterations)]
-            subprocess.run([str(args.binary), str(path), *limit], check=True)
+            for attempt in range(2):
+                if not path.exists():
+                    config = block_config(source, fixed, block, decks, args.workers, native)
+                    path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
+                print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
+                if resumed([str(args.binary), str(path), *limit]):
+                    break
+                if attempt:
+                    raise SystemExit(f"block {block}: the driver refused a fresh run")
+                restart(args.arm, block, path, native, "refused resume")
             if limit:
                 return
         prune_block(native)
