@@ -113,3 +113,7 @@ Fix `d6ec2485e`: the wrapper no longer compares commits. It runs the selected dr
 The new exit trap runs under `set -e`. If the server has exited, `kill` fails and the trap exits before restoring the saved status. With an already-exited child and workflow status 42, the launcher's trap returned 1 in a shell check. Handle the absent PID as part of cleanup, then propagate the original workflow status. Add the already-dead server case to the launcher checks. [Exit trap](https://github.com/WillWroble/mtg-kernel/blob/3f11eedb9e/scripts/experiments/entities_compare_v1.sh#L110-L115)
 
 Fix `d6ec2485e`: the trap's `kill` is `|| true` too, so an exited server leaves the saved status. Check, the launcher stubs with a server that binds the socket and exits at once: arm exiting 0 and 1 gives launcher 0 and 1; with the previous trap, 1 and 1. Result: as expected.
+
+## Follow-up review through `49ecc84513`
+
+Both findings from the preceding review are resolved in `d6ec2485e2`. Source inspection confirms the selected driver now checks its own saved manifest. A resume refusal triggers one fresh attempt, while other driver failures propagate. The GPU cleanup trap now preserves the workflow status even when the server has already exited. The runtime checks recorded above are the implementer’s. No new findings in this diff.
