@@ -94,26 +94,25 @@ def plan(graphs: list[dict], c: Config, device, visible: list[np.ndarray] | None
     """Packs ``graphs`` (each with numpy arrays) as the Rust ``pack`` and
     ``forward`` do. ``visible``: per graph, each node's leaf visibility (leaf
     dropout); None means every leaf is visible."""
-    node_type, leaf_row, leaf_value, edges, cands, graph_of, ranges, own = [], [], [], [], [], [], [], []
-    base = 0
-    for k, g in enumerate(graphs):
-        t = np.asarray(g["node_type"], np.int64)
-        e = np.asarray(g["edges"], np.int64).reshape(-1, 3)
-        node_type.append(t)
-        leaf_row.append(np.asarray(g["leaf_row"], np.int64))
-        leaf_value.append(np.asarray(g["leaf_value"], np.float32))
-        edges.append(e + np.array([base, base, 0]))
-        first = sum(len(x) for x in cands)
-        cands.append(np.asarray(g["candidates"], np.int64) + base)
-        ranges.append((first, first + len(g["candidates"])))
-        graph_of.append(np.full(len(t), k))
-        o = np.zeros(len(t), bool)
-        is_dec = (t[e[:, 0]] == LEAF) & (np.asarray(g["leaf_row"])[e[:, 0]] == c.decision_row)
-        o[e[is_dec, 1]] = True
-        own.append(o)
-        base += len(t)
-    t, rows, values = np.concatenate(node_type), np.concatenate(leaf_row), np.concatenate(leaf_value)
-    e, cand, gof, own = np.concatenate(edges), np.concatenate(cands), np.concatenate(graph_of), np.concatenate(own)
+    count = len(graphs)
+    sizes = np.array([len(g["node_type"]) for g in graphs])
+    base = np.cumsum(sizes) - sizes
+    t = np.concatenate([np.asarray(g["node_type"], np.int64) for g in graphs])
+    rows = np.concatenate([np.asarray(g["leaf_row"], np.int64) for g in graphs])
+    values = np.concatenate([np.asarray(g["leaf_value"], np.float32) for g in graphs])
+    edge_lists = [np.asarray(g["edges"], np.int64).reshape(-1, 3) for g in graphs]
+    cand_lists = [np.asarray(g["candidates"], np.int64) for g in graphs]
+    e = np.concatenate(edge_lists)
+    e[:, :2] += np.repeat(base, [len(x) for x in edge_lists])[:, None]
+    cand_counts = np.array([len(x) for x in cand_lists])
+    cand = np.concatenate(cand_lists) + np.repeat(base, cand_counts)
+    first = np.cumsum(cand_counts) - cand_counts
+    ranges = list(zip(first.tolist(), (first + cand_counts).tolist()))
+    gof = np.repeat(np.arange(count), sizes)
+    # A node is the deciding player's if a decision-row leaf hangs off it.
+    own = np.zeros(len(t), bool)
+    is_dec = (t[e[:, 0]] == LEAF) & (rows[e[:, 0]] == c.decision_row)
+    own[e[is_dec, 1]] = True
     vis = (t == LEAF) if visible is None else (np.concatenate(visible) & (t == LEAF))
     child, parent, label = e[:, 0], e[:, 1], e[:, 2]
 
@@ -136,16 +135,28 @@ def plan(graphs: list[dict], c: Config, device, visible: list[np.ndarray] | None
         stages.append(tuple(torch.as_tensor(x, device=device) for x in (nodes, src, lbl, q, kpos)))
 
     internal = np.flatnonzero(t != LEAF)
-    count = len(graphs)
     slot = np.full(len(t), -1)
     slot[internal] = count + np.arange(len(internal))
-    members = [np.concatenate([[k], slot[internal[gof[internal] == k]]]) for k in range(count)]
-    gq = np.concatenate([np.repeat(m, len(m)) for m in members])
-    gk = np.concatenate([np.tile(m, len(m)) for m in members])
-    players = np.flatnonzero(t == PLAYER)
+    # Each graph's members, in order: its CLS row, then its internal nodes'
+    # rows; every ordered pair of one graph's members, row-major.
+    width = 1 + np.bincount(gof[internal], minlength=count)
+    start = np.cumsum(width) - width
+    members = np.empty(width.sum(), np.int64)
+    members[start] = np.arange(count)
+    is_cls = np.zeros(len(members), bool)
+    is_cls[start] = True
+    members[~is_cls] = slot[internal]
+    # The pairs (millions in a large batch) are expanded on the device.
     as_t = lambda x, dtype=torch.long: torch.as_tensor(x, dtype=dtype, device=device)
+    width, start, members = as_t(width), as_t(start), as_t(members)
+    pairs = width * width
+    group = torch.repeat_interleave(torch.arange(count, device=device), pairs)
+    offset = torch.arange(len(group), device=device) - torch.repeat_interleave(torch.cumsum(pairs, 0) - pairs, pairs)
+    gq = members[start[group] + torch.div(offset, width[group], rounding_mode="floor")]
+    gk = members[start[group] + offset % width[group]]
+    players = np.flatnonzero(t == PLAYER)
     return Plan(as_t(t), as_t(rows), as_t(values, torch.float32), as_t(np.flatnonzero(vis)), stages,
-                as_t(internal), as_t(gof[internal]), (as_t(gq), as_t(gk)), as_t(slot[cand]), ranges,
+                as_t(internal), as_t(gof[internal]), (gq, gk), as_t(slot[cand]), ranges,
                 as_t(slot[players]), as_t(np.where(own[players], 1.0, -1.0), torch.float32), count)
 
 
