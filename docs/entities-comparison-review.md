@@ -132,3 +132,19 @@ Each call to `run_arms` truncates both arm logs. With two or more evaluation mil
 
 Fix `d38b96cc5`: the launcher runs the evaluator at every milestone, with no skip on an existing report, so the evaluator's checks decide. Seat collections of the same checkpoint pair are reused, and a seat of any other pair is set aside and collected again (`same_pair`, unchanged). Each arm's log is appended under a heading per milestone launch instead of being truncated. Check: launcher stubs (cargo, and python3 recording each call and writing the report), 40 blocks with `EVAL_EVERY=20`, run twice. Both passes call the evaluator for blocks 20 and 40, so the rerun reaches the pair checks with both reports present, and each arm log keeps all four milestone outputs. `EVAL_EVERY=15` with 40 blocks exits 2 before training. Result: as expected. The live pod (`n2a27n5rpnrq5z`) still runs `7b20058608`. It is not restarted for this; the fixes apply at its next launch.
 
+
+## Follow-up review through `e6e1c371b0`
+
+Confirmed both milestone fixes in source. Each milestone invokes evaluation so the checkpoint-pair checks run, and both arm logs append. The checks below exercised shell behavior locally and inspected the generated-config and native-validation paths. No pod or GPU was used.
+
+### Open · High · A fractional pod lease can disable the experiment deadline
+
+The new GPU pod script strips the fractional part of MAX_HOURS before computing seconds. With 0.5 hours, its expression produced a zero-second budget and GNU timeout let a child sleep to completion. A long-running stage launched in that second can run indefinitely. Convert hours to seconds before rounding, reject depleted budgets before spawning, and use a bounded kill grace for a stage that ignores TERM. Test a half-hour lease and a subsecond lease with a fixed clock. [Deadline calculation and use](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/scripts/experiments/entities_gpu_v1_pod.sh#L36)
+
+### Open · Medium · A failed experiment stage reports a successful pod command
+
+The launcher saves the stage status and waits for the log-reading window, then falls through with the wait's status. In a shell check a failed child followed by the same end-of-script logic returned zero. Explicitly exit with the saved status after the wait so the shutdown trap runs and the caller sees the failure. Check both an ordinary stage error and timeout status 124. [Pod command exit](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/scripts/experiments/entities_gpu_v1_pod.sh#L102-L106)
+
+### Open · Medium · Wide net-8 configs can fail native validation
+
+The CLI offers net-8, but a merge of 16 with serial preparation emits a 1,280 MiB trajectory bound. The native validator permits a nondefault serial bound only for the entities learner. Generate a supported net-8 config or reject this combination before writing it. Test both arms with merge 16 against the native validation rules. [Config generator](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/python/tools/entities_gpu_v1/wide_v1.py#L27-L46) · [Native validation](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/mtg-kernel/src/native_expanded_training_run_v1.rs#L734-L744)
