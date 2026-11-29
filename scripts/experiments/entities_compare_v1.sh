@@ -51,12 +51,14 @@ run_with_deadline() {
 }
 
 # Runs `COMMAND... --arm ARM --workers W` for each arm in ARMS in the
-# background (W from ARM_WORKERS), each with its log in ROOT/ARM.log, and
-# waits for each. Fails, naming every failed arm, unless all succeed.
+# background (W from ARM_WORKERS), each appending to its log ROOT/ARM.log
+# under a heading, and waits for each. Fails, naming every failed arm,
+# unless all succeed.
 run_arms() {
     local arms=($ARMS) pids=() i status failed=0
     for i in "${!arms[@]}"; do
-        "$@" --arm "${arms[$i]}" --workers "${ARM_WORKERS[${arms[$i]}]}" > "$ROOT/${arms[$i]}.log" 2>&1 &
+        echo "== $(date -u) $*" >> "$ROOT/${arms[$i]}.log"
+        "$@" --arm "${arms[$i]}" --workers "${ARM_WORKERS[${arms[$i]}]}" >> "$ROOT/${arms[$i]}.log" 2>&1 &
         pids+=("$!")
     done
     for i in "${!arms[@]}"; do
@@ -134,7 +136,8 @@ workflow() {
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
             --binary target/release/native_expanded_training_run_v1
         [ "$ARMS" = "net8 entities" ] || continue
-        [ -s "$ROOT/eval-block-$(printf %02d "$mark").json" ] && continue
+        # Every time: the evaluator reuses seat collections of this exact
+        # checkpoint pair and collects again for any other.
         python3 python/tools/entities_compare_v1.py eval \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
             --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval-block-$(printf %02d "$mark").json"
