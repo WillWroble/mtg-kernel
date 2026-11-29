@@ -734,8 +734,11 @@ impl NativeExpandedTrainingRunV1 {
         crate::expanded_deck_training_v1::validate_max_trajectory_batch_mebibytes_v1(
             self.max_trajectory_batch_mebibytes,
         )?;
+        // The entities update reads its rows without preparation, so a wide
+        // entities update (more than 512 MiB of trajectories) may raise it too.
         check(
             self.preparation_workers > 1
+                || self.initial_source.e_learner.is_some()
                 || self.max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
         )?;
@@ -3281,6 +3284,19 @@ mod tests {
             .validate_v1()
             .unwrap_err()
             .contains("max_trajectory_batch_mebibytes applies to prepared updates only"));
+        // The entities update reads its rows without preparation: serial
+        // entities runs may raise the bound.
+        let mut entities = serial.clone();
+        entities.initial_source.e_learner =
+            Some(Box::new(crate::expanded_deck_training_v1::e_learner_v1::ELearnerSourceV1 {
+                schema: crate::expanded_deck_training_v1::e_learner_v1::E_LEARNER_SOURCE_SCHEMA_V1.into(),
+                initial: PinnedFileV1 {
+                    path: std::env::temp_dir().join("entities-initial.bin"),
+                    sha256: "b".repeat(64),
+                },
+            }));
+        entities.validate_v1().unwrap();
+        assert_eq!(entities.trajectory_batch_bytes_v1(), 2048 << 20);
         let mut manifest = json!({});
         record_collection_execution(&raised, &mut manifest);
         assert_eq!(manifest["max_trajectory_batch_mebibytes"], json!(2048));

@@ -272,8 +272,13 @@ def serve(path: str, device: str, max_batch: int, wait: float) -> None:
                 except Exception as error:  # noqa: BLE001 - reported to the client
                     send_json(self.request, {"error": str(error)})
 
+    class Server(socketserver.ThreadingUnixStreamServer):
+        # Every collection thread connects at once; Linux refuses a connect
+        # beyond the listen backlog (default 5) instead of waiting.
+        request_queue_size = 1024
+
     Path(path).unlink(missing_ok=True)
-    with socketserver.ThreadingUnixStreamServer(path, Handler) as server:
+    with Server(path, Handler) as server:
         server.daemon_threads = True
         server.serve_forever()
 

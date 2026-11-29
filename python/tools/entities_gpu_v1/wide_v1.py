@@ -1,7 +1,9 @@
 """A wide variant of the comparison's block config, for GPU throughput runs:
 every ``merge`` consecutive updates of the nine-deck block (10 games each)
 become one update of ``10 * merge`` games, collected by ``workers`` threads
-at once, so remote scoring batches up to that many decisions.
+at once, so remote scoring batches up to that many decisions. A wide
+update's trajectory bound is raised with it (8 MiB per game, at most the
+driver's 4096 MiB).
 
     python wide_v1.py --sources SOURCES.json --arm entities --block B --merge K
         --workers W --updates U --out CONFIG.json --output-directory DIR
@@ -19,6 +21,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import entities_compare_v1 as compare  # noqa: E402
 
+MAX_BATCH_MEBIBYTES = 4096  # the native driver's ceiling
+
 
 def wide_config(source: dict, fixed: dict, block: int, merge: int, workers: int, native: Path,
                 updates: int | None = None) -> dict:
@@ -27,6 +31,10 @@ def wide_config(source: dict, fixed: dict, block: int, merge: int, workers: int,
     narrow = config["iterations"]
     config["iterations"] = [{"episodes": [e for it in narrow[k:k + merge] for e in it["episodes"]]}
                             for k in range(0, len(narrow), merge)][:updates]
+    if merge > 1:
+        # An entities game's trajectory is a few MB; the default bound
+        # (512 MiB) holds about 100 games.
+        config["max_trajectory_batch_mebibytes"] = min(MAX_BATCH_MEBIBYTES, max(512, 8 * 10 * merge))
     return config
 
 

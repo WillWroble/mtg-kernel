@@ -6,6 +6,8 @@
 #
 # Within MAX_HOURS: installs Rust if missing, checks out COMMIT, builds, and
 # runs each STAGE in order:
+#   unit   the native driver's trajectory-bound test (a wide entities update
+#          raises the bound);
 #   bench  plays a two-game entities smoke for real graphs, dumps them as a
 #          parity fixture, checks GPU parity, and benchmarks scoring by batch
 #          size (python/tools/entities_gpu_v1/bench.py);
@@ -15,8 +17,8 @@
 #          games in one update on 320 threads (wide_v1.py; seconds per game
 #          in wide.jsonl).
 # Results and this log are under /workspace/bench (serve them on port 8000
-# to read them). The pod then stays up for reading until MAX_HOURS from the
-# start, and is stopped.
+# to read them). The pod then stays up for reading, after a failure too,
+# until MAX_HOURS from the start, and is stopped.
 set -euo pipefail
 COMMIT=$1
 MAX_HOURS=$2
@@ -32,6 +34,10 @@ stop_pod() {
 }
 trap 'echo "== $(date -u) exit $?"; stop_pod' EXIT
 deadline=$(( $(date +%s) + ${MAX_HOURS%.*} * 3600 ))
+
+unit() {
+    cargo test --release --locked -p mtg-kernel --lib max_trajectory_batch_mebibytes_preserves_wire_and_validates
+}
 
 bench() {
     rm -rf "$OUT/smoke"
@@ -54,7 +60,10 @@ wide_run() {
     python3 python/tools/entities_gpu_v1/wide_v1.py --sources "$OUT/wide/sources.json" --merge "$merge" \
         --workers "$workers" --updates "$updates" --out "$OUT/wide/$name.json" --output-directory "$OUT/wide/$name"
     start=$(date +%s%N)
-    env "$@" target/release/native_expanded_training_run_v1 "$OUT/wide/$name.json" > "$OUT/wide/$name.log" 2>&1
+    env "$@" target/release/native_expanded_training_run_v1 "$OUT/wide/$name.json" > "$OUT/wide/$name.log" 2>&1 || {
+        tail -n 20 "$OUT/wide/$name.log"
+        return 1
+    }
     python3 -c "import json,sys; s=int(sys.argv[2]) / 1e9; g=int(sys.argv[3]); print(json.dumps({'run': sys.argv[1], 'games': g, 'cpus': int(sys.argv[4]), 'seconds': round(s, 1), 'seconds_per_game': round(s / g, 3)}))" \
         "$name" "$(( $(date +%s%N) - start ))" "$(( merge * updates * 10 ))" "$(nproc)" | tee -a "$OUT/wide.jsonl"
 }
@@ -90,6 +99,8 @@ work() {
     done
     echo "== $(date -u) done"
 }
-timeout "$(( deadline - $(date +%s) ))" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f bench wide_run wide work); work"
+status=0
+timeout "$(( deadline - $(date +%s) ))" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?
+[ "$status" = 0 ] || echo "== $(date -u) failed with status $status; up for reading until the deadline"
 left=$(( deadline - $(date +%s) ))
 [ "$left" -le 0 ] || sleep "$left"

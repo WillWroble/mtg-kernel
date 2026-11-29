@@ -6001,9 +6001,11 @@ fn execute_command_v1(
             validate_preparation_workers_v1(preparation_workers)?;
             validate_max_prepared_tensor_mebibytes_v1(max_prepared_tensor_mebibytes)?;
             validate_max_trajectory_batch_mebibytes_v1(max_trajectory_batch_mebibytes)?;
-            // As on the run config: one preparation worker keeps the default.
+            // As on the run config: one preparation worker keeps the default,
+            // except for the entities update, which reads its rows directly.
             ensure(
                 preparation_workers > 1
+                    || source.e_learner.is_some()
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
@@ -6080,9 +6082,11 @@ fn execute_command_v1(
             validate_preparation_workers_v1(preparation_workers)?;
             validate_max_prepared_tensor_mebibytes_v1(max_prepared_tensor_mebibytes)?;
             validate_max_trajectory_batch_mebibytes_v1(max_trajectory_batch_mebibytes)?;
-            // As on the run config: one preparation worker keeps the default.
+            // As on the run config: one preparation worker keeps the default,
+            // except for the entities update, which reads its rows directly.
             ensure(
                 preparation_workers > 1
+                    || source.e_learner.is_some()
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
