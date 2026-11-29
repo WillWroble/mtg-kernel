@@ -102,10 +102,14 @@ Fix `416f90417`: the workflow keeps the server's PID and its exit trap kills and
 
 Confirmed in source that the bootstrap installs a fallback before fetching the helper and rejects an exhausted setup budget. GPU training evicts the input SHA on an exception, and the workflow now retains the server PID for cleanup. Local scoring still loads the named container before remote training. The implementer's runtime results are recorded above. This pass used source inspection and a shell check.
 
-### Open · Medium · Resume compares the checkout with the saved plan even when a different binary is selected
+### Fixed · Medium · Resume compares the checkout with the saved plan even when a different binary is selected
 
 The public `--binary` argument can point to a build from another checkout. If the selected binary and saved plan are both from A while the Python checkout is at B, the wrapper archives a compatible partial block and starts it over. Conversely, rebuilding from changed tracked sources at the same HEAD passes the wrapper check but fails the driver's full manifest comparison. Use the selected executable's embedded commit and tracked-tree digest for this decision, or let the driver report a specific incompatibility before archiving. Check both a compatible external binary and a same-HEAD build with a different tree. [Wrapper](https://github.com/WillWroble/mtg-kernel/blob/3f11eedb9e/python/tools/entities_compare_v1.py#L100-L123) · [Native manifest comparison](https://github.com/WillWroble/mtg-kernel/blob/3f11eedb9e/mtg-kernel/src/native_expanded_training_run_v1.rs#L2127-L2155)
 
-### Open · Medium · GPU cleanup masks the workflow status when the server has already exited
+Fix `d6ec2485e`: the wrapper no longer compares commits. It runs the selected driver, passes its stderr through, and restarts the block (config and run set aside) only if the driver itself refuses with `resume plan or implementation differs`, the driver's full manifest check; a fresh run that is refused again fails. The prepared-updates and worker-count restarts stay. Check, stub driver that records its build in `run.json` and refuses another: an unfinished block from build A resumed by a build-A binary ran with no restart; with a build-B binary (same HEAD, other tree) it was refused, set aside and run fresh; a driver refusing every run exited 1 after one restart. Result: as expected.
+
+### Fixed · Medium · GPU cleanup masks the workflow status when the server has already exited
 
 The new exit trap runs under `set -e`. If the server has exited, `kill` fails and the trap exits before restoring the saved status. With an already-exited child and workflow status 42, the launcher's trap returned 1 in a shell check. Handle the absent PID as part of cleanup, then propagate the original workflow status. Add the already-dead server case to the launcher checks. [Exit trap](https://github.com/WillWroble/mtg-kernel/blob/3f11eedb9e/scripts/experiments/entities_compare_v1.sh#L110-L115)
+
+Fix `d6ec2485e`: the trap's `kill` is `|| true` too, so an exited server leaves the saved status. Check, the launcher stubs with a server that binds the socket and exits at once: arm exiting 0 and 1 gives launcher 0 and 1; with the previous trap, 1 and 1. Result: as expected.
