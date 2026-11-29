@@ -33,7 +33,17 @@ stop_pod() {
     [ -z "${RUNPOD_POD_ID:-}" ] || timeout 60 runpodctl stop pod "$RUNPOD_POD_ID"
 }
 trap 'echo "== $(date -u) exit $?"; stop_pod' EXIT
-deadline=$(( $(date +%s) + ${MAX_HOURS%.*} * 3600 ))
+# Seconds from fractional hours, rounded down; a lease with no whole second
+# left is refused before anything starts.
+deadline=$(awk -v h="$MAX_HOURS" -v now="$(date +%s)" 'BEGIN { if (!(h + 0 > 0)) exit 1; printf "%d", now + h * 3600 }') || {
+    echo "MAX_HOURS must be positive, not $MAX_HOURS"
+    exit 2
+}
+left() { echo "$(( deadline - $(date +%s) ))"; }
+if [ "$(left)" -le 0 ]; then
+    echo "no time left in a $MAX_HOURS h lease"
+    exit 2
+fi
 
 unit() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -111,7 +121,7 @@ work() {
     [ -z "$failed" ]
 }
 status=0
-timeout "$(( deadline - $(date +%s) ))" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?
+timeout --kill-after=60 "$(left)" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?
 [ "$status" = 0 ] || echo "== $(date -u) failed with status $status; up for reading until the deadline"
-left=$(( deadline - $(date +%s) ))
-[ "$left" -le 0 ] || sleep "$left"
+[ "$(left)" -le 0 ] || sleep "$(left)"
+exit "$status"

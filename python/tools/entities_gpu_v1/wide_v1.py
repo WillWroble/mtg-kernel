@@ -5,11 +5,12 @@ at once, so remote scoring batches up to that many decisions. A wide
 update's trajectory bound is raised with it (8 MiB per game, at most the
 driver's 4096 MiB).
 
-    python wide_v1.py --sources SOURCES.json --arm entities --block B --merge K
+    python wide_v1.py --sources SOURCES.json --block B --merge K
         --workers W --updates U --out CONFIG.json --output-directory DIR
 
 ``--updates`` keeps the first U wide updates (all by default). Prints the
-config's path.
+config's path. The entities arm only: the native driver raises net-8's bound
+only for prepared updates, which this comparison does not use.
 """
 from __future__ import annotations
 
@@ -41,7 +42,6 @@ def wide_config(source: dict, fixed: dict, block: int, merge: int, workers: int,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sources", type=Path, required=True)
-    parser.add_argument("--arm", choices=("net8", "entities"), default="entities")
     parser.add_argument("--block", type=int, default=1)
     parser.add_argument("--merge", type=int, required=True)
     parser.add_argument("--workers", type=int, required=True)
@@ -50,7 +50,7 @@ def main() -> int:
     parser.add_argument("--output-directory", type=Path, required=True)
     args = parser.parse_args()
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
-    config = wide_config(sources[args.arm], sources["net8"], args.block, args.merge, args.workers,
+    config = wide_config(sources["entities"], sources["net8"], args.block, args.merge, args.workers,
                          args.output_directory.resolve(), args.updates)
     args.out.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
     print(args.out)
