@@ -137,14 +137,33 @@ Fix `d38b96cc5`: the launcher runs the evaluator at every milestone, with no ski
 
 Confirmed both milestone fixes in source. Each milestone invokes evaluation so the checkpoint-pair checks run, and both arm logs append. The checks below exercised shell behavior locally and inspected the generated-config and native-validation paths. No pod or GPU was used.
 
-### Open · High · A fractional pod lease can disable the experiment deadline
+### Fixed · High · A fractional pod lease can disable the experiment deadline
 
 The new GPU pod script strips the fractional part of MAX_HOURS before computing seconds. With 0.5 hours, its expression produced a zero-second budget and GNU timeout let a child sleep to completion. A long-running stage launched in that second can run indefinitely. Convert hours to seconds before rounding, reject depleted budgets before spawning, and use a bounded kill grace for a stage that ignores TERM. Test a half-hour lease and a subsecond lease with a fixed clock. [Deadline calculation and use](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/scripts/experiments/entities_gpu_v1_pod.sh#L36)
 
-### Open · Medium · A failed experiment stage reports a successful pod command
+### Fixed · Medium · A failed experiment stage reports a successful pod command
 
 The launcher saves the stage status and waits for the log-reading window, then falls through with the wait's status. In a shell check a failed child followed by the same end-of-script logic returned zero. Explicitly exit with the saved status after the wait so the shutdown trap runs and the caller sees the failure. Check both an ordinary stage error and timeout status 124. [Pod command exit](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/scripts/experiments/entities_gpu_v1_pod.sh#L102-L106)
 
-### Open · Medium · Wide net-8 configs can fail native validation
+### Fixed · Medium · Wide net-8 configs can fail native validation
 
 The CLI offers net-8, but a merge of 16 with serial preparation emits a 1,280 MiB trajectory bound. The native validator permits a nondefault serial bound only for the entities learner. Generate a supported net-8 config or reject this combination before writing it. Test both arms with merge 16 against the native validation rules. [Config generator](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/python/tools/entities_gpu_v1/wide_v1.py#L27-L46) · [Native validation](https://github.com/WillWroble/mtg-kernel/blob/e6e1c371b0/mtg-kernel/src/native_expanded_training_run_v1.rs#L734-L744)
+
+Fix `4d8eccf23`, for all three findings:
+
+- **Lease:** the GPU pod script converts fractional hours to seconds before rounding, the same way the comparison pod script does. A lease with no whole second left is refused before anything starts. The work runs under `timeout --kill-after=60`.
+- **Exit status:** after the reading window, the script exits with the saved work status, so the trap still stops the pod and the caller sees the failure.
+- **Wide configs:** `wide_v1.py` no longer takes `--arm`; it writes entities configs only, and its docstring says why.
+
+Check: the pod script with a fixed clock (a `date` stub at 1,000,000 s) and stubbed `timeout` and `sleep`.
+
+| Lease | Stage status | Result |
+|---|---|---|
+| 0.5 h | 1 | `timeout --kill-after=60 1800`, read window `sleep 1800`, exit 1 |
+| 0.5 h | 124 | the same, exit 124 |
+| 0.5 h | 0 | exit 0 |
+| 0.0001 h | — | exit 2, "no time left", no `timeout` call |
+| 0 h | — | exit 2, "must be positive" |
+
+`wide_v1.py --arm net8` is rejected by the argument parser. Merge 16 for entities writes one preparation worker and a 1,280 MiB bound, which the native validator admits for entities sources (`e6e1c371b0`). Its unit test runs on the GPU pod (`entities_gpu_v1_pod.sh` stage `unit`). Result: as expected.
+
