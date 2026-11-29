@@ -5,7 +5,7 @@
 #       | bash -s COMMIT MAX_HOURS STAGE...
 #
 # Within MAX_HOURS: installs Rust if missing, checks out COMMIT, builds, and
-# runs each STAGE in order:
+# runs each STAGE in order (a failed stage does not stop the later ones):
 #   unit   the native driver's trajectory-bound test (a wide entities update
 #          raises the bound);
 #   bench  plays a two-game entities smoke for real graphs, dumps them as a
@@ -36,7 +36,8 @@ trap 'echo "== $(date -u) exit $?"; stop_pod' EXIT
 deadline=$(( $(date +%s) + ${MAX_HOURS%.*} * 3600 ))
 
 unit() {
-    cargo test --release --locked -p mtg-kernel --lib max_trajectory_batch_mebibytes_preserves_wire_and_validates
+    CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo test --release --locked -p mtg-kernel --lib max_trajectory_batch_mebibytes_preserves_wire_and_validates
 }
 
 bench() {
@@ -92,12 +93,22 @@ work() {
     cd "$REPO"
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --release --locked -p mtg-kernel --bin entities_init_v1 --bin native_expanded_training_run_v1
-    local stage
+    # Each stage runs whatever the others do; the work fails if any did.
+    # (Outside a condition, so `set -e` holds inside each stage.)
+    local stage status failed=""
     for stage in $STAGES; do
         echo "== $(date -u) stage $stage"
-        "$stage"
+        set +e
+        ( set -e; "$stage" )
+        status=$?
+        set -e
+        if [ "$status" != 0 ]; then
+            echo "== $(date -u) stage $stage failed with status $status"
+            failed="$failed $stage"
+        fi
     done
-    echo "== $(date -u) done"
+    echo "== $(date -u) done${failed:+; failed:$failed}"
+    [ -z "$failed" ]
 }
 status=0
 timeout "$(( deadline - $(date +%s) ))" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?

@@ -3295,6 +3295,10 @@ mod tests {
                     sha256: "b".repeat(64),
                 },
             }));
+        entities.loss_selection = serde_json::from_value(json!({
+            "kind": "gae_advantage_value_v1", "gamma": 1.0, "lambda": 0.9, "entropy_coefficient": 0.0
+        }))
+        .unwrap();
         entities.validate_v1().unwrap();
         assert_eq!(entities.trajectory_batch_bytes_v1(), 2048 << 20);
         let mut manifest = json!({});
