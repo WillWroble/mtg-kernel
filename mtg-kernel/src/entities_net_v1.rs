@@ -57,6 +57,9 @@ pub struct ConfigV1 {
     pub decision_row: usize,
     pub embed_std: f32,
     pub leaf_dropout: f32,
+    /// A smooth bound on the policy logits, `cap * tanh(logit / cap)`;
+    /// 0 is none (every container before it).
+    pub logit_cap: f32,
 }
 
 impl ConfigV1 {
@@ -75,7 +78,16 @@ impl ConfigV1 {
             decision_row,
             embed_std: 0.02,
             leaf_dropout: 0.1,
+            logit_cap: 0.0,
         }
+    }
+
+    /// The P2-1 recipe without leaf dropout and with policy logits capped at
+    /// 10 (`cap * tanh(x / cap)`): uncapped, logits grew to the hundreds on a
+    /// minority of decisions, and dropout at training only (not in play)
+    /// could then make the played action look impossible to the update.
+    pub fn p2_capped_v1(leaf_vocab: usize, edge_vocab: usize, decision_row: usize) -> Self {
+        Self { leaf_dropout: 0.0, logit_cap: 10.0, ..Self::p2_v1(leaf_vocab, edge_vocab, decision_row) }
     }
 }
 
@@ -260,6 +272,8 @@ enum Op {
     Norm { x: Id, n: NormIdx, mean: Vec<f32>, rstd: Vec<f32> },
     Gelu { x: Id },
     Relu { x: Id },
+    /// `cap * tanh(x / cap)`.
+    Cap { x: Id, cap: f32 },
     Rows { x: Id, idx: Vec<usize> },
     /// `base` with `rows` replaced by `src`'s rows (`index_copy`).
     Replace { base: Id, src: Id, rows: Vec<usize> },
@@ -366,6 +380,12 @@ impl<'m> Tape<'m> {
         let val = self.vals[x].iter().map(|&v| v.max(0.0)).collect();
         let width = self.width[x];
         self.push(Op::Relu { x }, val, width)
+    }
+
+    fn cap(&mut self, x: Id, cap: f32) -> Id {
+        let val = self.vals[x].iter().map(|&v| cap * (v / cap).tanh()).collect();
+        let width = self.width[x];
+        self.push(Op::Cap { x, cap }, val, width)
     }
 
     fn select(&mut self, x: Id, idx: Vec<usize>) -> Id {
@@ -518,6 +538,17 @@ impl<'m> Tape<'m> {
                 Op::Relu { x } => {
                     let dx: Vec<f32> =
                         self.vals[*x].iter().zip(&dy).map(|(&v, &d)| if v > 0.0 { d } else { 0.0 }).collect();
+                    acc(&mut g, *x, &dx, dx.len());
+                }
+                Op::Cap { x, cap } => {
+                    let dx: Vec<f32> = self.vals[*x]
+                        .iter()
+                        .zip(&dy)
+                        .map(|(&v, &d)| {
+                            let t = (v / cap).tanh();
+                            d * (1.0 - t * t)
+                        })
+                        .collect();
                     acc(&mut g, *x, &dx, dx.len());
                 }
                 Op::Rows { x, idx } => {
@@ -1106,6 +1137,7 @@ impl EntitiesNetV1 {
         let p1 = t.linear(cand, lay.policy.0);
         let p1 = t.relu(p1);
         let logits = t.linear(p1, lay.policy.1);
+        let logits = if lay.config.logit_cap > 0.0 { t.cap(logits, lay.config.logit_cap) } else { logits };
 
         // Value: tanh(own player's score - the opponent's), per graph.
         let players: Vec<usize> = (0..n).filter(|&i| g.node_type[i] == PLAYER).collect();
@@ -1337,6 +1369,7 @@ mod tests {
             decision_row: 19,
             embed_std: 0.5,
             leaf_dropout: 0.0,
+            logit_cap: 0.0,
         }
     }
 
@@ -1389,7 +1422,31 @@ mod tests {
 
     #[test]
     fn gradient_matches_finite_differences() {
-        let net = EntitiesNetV1::init(tiny(), 7);
+        gradient_check(tiny());
+    }
+
+    /// The capped head (`logit_cap`): a small cap, so its tanh bends the
+    /// logits it trains through.
+    #[test]
+    fn capped_gradient_matches_finite_differences() {
+        gradient_check(ConfigV1 { logit_cap: 0.5, ..tiny() });
+    }
+
+    #[test]
+    fn capped_logits_stay_within_the_cap() {
+        let config = ConfigV1 { logit_cap: 0.25, ..tiny() };
+        let mut net = EntitiesNetV1::init(config, 5);
+        for v in &mut net.values {
+            *v *= 40.0; // logits far beyond the cap without it
+        }
+        let out = net.score(&graph()).unwrap();
+        assert!(out.logits.iter().all(|x| x.abs() <= 0.25), "{:?}", out.logits);
+        let uncapped = EntitiesNetV1 { layout: LayoutV1::of(tiny()), ..net.clone() };
+        assert!(uncapped.score(&graph()).unwrap().logits.iter().any(|x| x.abs() > 0.25));
+    }
+
+    fn gradient_check(config: ConfigV1) {
+        let net = EntitiesNetV1::init(config, 7);
         let g = graph();
         let group = GroupV1 { substeps: vec![SubstepV1 { graph: &g, selected: 1 }], advantage: 0.7, value_target: -0.4 };
         let mut grad = vec![0.0; net.values.len()];

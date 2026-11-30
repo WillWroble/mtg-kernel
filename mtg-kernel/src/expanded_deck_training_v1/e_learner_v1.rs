@@ -62,13 +62,18 @@ pub(super) const E_LEARNER_NET8_REFUSAL_V1: &str =
 pub const E_STATE_MAGIC_V1: &[u8; 8] = b"MTGENT1\0";
 const E_STATE_VERSION_V1: u32 = 1;
 const E_HEADER_BYTES_V1: usize = 8 + 4 + 9 * 8 + 2 * 4 + 8;
+/// Version 2 adds the logit cap (f32 bits) after the leaf dropout. An
+/// uncapped config is still written as version 1, byte for byte as before.
+const E_STATE_VERSION_V2: u32 = 2;
+const E_HEADER_BYTES_V2: usize = E_HEADER_BYTES_V1 + 4;
 
 pub fn encode_e_state_v1(state: &TrainStateV1) -> Vec<u8> {
     let c = state.model.config();
     let len = state.model.values.len();
-    let mut bytes = Vec::with_capacity(E_HEADER_BYTES_V1 + 12 * len);
+    let capped = c.logit_cap != 0.0;
+    let mut bytes = Vec::with_capacity(E_HEADER_BYTES_V2 + 12 * len);
     bytes.extend_from_slice(E_STATE_MAGIC_V1);
-    bytes.extend_from_slice(&E_STATE_VERSION_V1.to_le_bytes());
+    bytes.extend_from_slice(&(if capped { E_STATE_VERSION_V2 } else { E_STATE_VERSION_V1 }).to_le_bytes());
     for size in [
         c.d_model,
         c.heads,
@@ -84,6 +89,9 @@ pub fn encode_e_state_v1(state: &TrainStateV1) -> Vec<u8> {
     }
     bytes.extend_from_slice(&c.embed_std.to_bits().to_le_bytes());
     bytes.extend_from_slice(&c.leaf_dropout.to_bits().to_le_bytes());
+    if capped {
+        bytes.extend_from_slice(&c.logit_cap.to_bits().to_le_bytes());
+    }
     bytes.extend_from_slice(&state.step.to_le_bytes());
     for values in [&state.model.values, &state.m, &state.v] {
         for x in values.iter() {
@@ -100,7 +108,10 @@ pub fn decode_e_state_v1(bytes: &[u8]) -> Result<TrainStateV1, String> {
     )?;
     let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-    ensure(u32_at(8) == E_STATE_VERSION_V1, "unknown entities container version")?;
+    let version = u32_at(8);
+    ensure(version == E_STATE_VERSION_V1 || version == E_STATE_VERSION_V2, "unknown entities container version")?;
+    let header = if version == E_STATE_VERSION_V2 { E_HEADER_BYTES_V2 } else { E_HEADER_BYTES_V1 };
+    ensure(bytes.len() >= header, "not an entities train-state container")?;
     let size = |k: usize| u64_at(12 + 8 * k) as usize;
     let config = ConfigV1 {
         d_model: size(0),
@@ -114,19 +125,24 @@ pub fn decode_e_state_v1(bytes: &[u8]) -> Result<TrainStateV1, String> {
         decision_row: size(8),
         embed_std: f32::from_bits(u32_at(84)),
         leaf_dropout: f32::from_bits(u32_at(88)),
+        logit_cap: if version == E_STATE_VERSION_V2 { f32::from_bits(u32_at(92)) } else { 0.0 },
     };
+    ensure(
+        config.logit_cap.is_finite() && config.logit_cap >= 0.0 && (version == E_STATE_VERSION_V1) == (config.logit_cap == 0.0),
+        "invalid entities logit cap",
+    )?;
     ensure(
         config.heads > 0 && config.d_model.is_multiple_of(config.heads) && config.d_model <= 4096,
         "invalid entities config",
     )?;
-    let step = u64_at(92);
+    let step = u64_at(header - 8);
     let len = crate::entities_net_v1::LayoutV1::of(config).len();
     ensure(
-        bytes.len() == E_HEADER_BYTES_V1 + 12 * len,
+        bytes.len() == header + 12 * len,
         "entities container length differs from its config",
     )?;
     let floats = |k: usize| -> Vec<f32> {
-        bytes[E_HEADER_BYTES_V1 + 4 * k * len..E_HEADER_BYTES_V1 + 4 * (k + 1) * len]
+        bytes[header + 4 * k * len..header + 4 * (k + 1) * len]
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect()
@@ -146,8 +162,12 @@ fn hex_v1(bytes: &[u8]) -> String {
 
 /// A fresh lineage's starting container: the P2-1 recipe, PyTorch's init.
 pub fn initial_e_state_v1(seed: u64) -> Vec<u8> {
-    let model = EntitiesNetV1::init(crate::entities_graph_v1::p2_config_v1(), seed);
-    encode_e_state_v1(&TrainStateV1::fresh(model))
+    initial_e_state_with_v1(crate::entities_graph_v1::p2_config_v1(), seed)
+}
+
+/// A fresh train-state container of `config`.
+pub fn initial_e_state_with_v1(config: crate::entities_net_v1::ConfigV1, seed: u64) -> Vec<u8> {
+    encode_e_state_v1(&TrainStateV1::fresh(EntitiesNetV1::init(config, seed)))
 }
 
 /// The `e_learner` member of a source.
@@ -751,12 +771,18 @@ pub fn smoke_v1(root: &std::path::Path, rounds: u64) -> Result<Vec<Value>, Strin
 /// the first `rows` learner decisions of `trajectory` as entities graphs, the
 /// P2-1 net at init `seed`, and its outputs on each. Writes `OUT/values.bin`
 /// (parameters, f32le) and `OUT/parity.json`.
-pub fn parity_dump_v1(trajectory: &std::path::Path, out: &std::path::Path, rows: usize, seed: u64) -> Result<(), String> {
+pub fn parity_dump_v1(
+    trajectory: &std::path::Path,
+    out: &std::path::Path,
+    rows: usize,
+    seed: u64,
+    config: crate::entities_net_v1::ConfigV1,
+) -> Result<(), String> {
     let bytes = fs::read(trajectory).map_err(err)?;
     let pin = PinnedFileV1 { path: trajectory.to_path_buf(), sha256: super::sha(&bytes) };
     let episodes = read_trajectory_batch_bounded_v1(&[pin], 1, super::MAX_BATCH_BYTES)?;
     let episode = &episodes[0];
-    let model = EntitiesNetV1::init(crate::entities_graph_v1::p2_config_v1(), seed);
+    let model = EntitiesNetV1::init(config, seed);
     let mut graphs = Vec::new();
     let mut outputs = Vec::new();
     for row in episode.decisions.iter().filter(|row| row.actor == episode.episode.learner_seat).take(rows) {
@@ -774,13 +800,26 @@ pub fn parity_dump_v1(trajectory: &std::path::Path, out: &std::path::Path, rows:
     let fixture = json!({"config": {"d_model": c.d_model, "heads": c.heads, "ffn": c.ffn, "passes": c.passes,
         "global_layers": c.global_layers, "head_hidden": c.head_hidden, "leaf_vocab": c.leaf_vocab,
         "edge_vocab": c.edge_vocab, "decision_row": c.decision_row, "embed_std": c.embed_std,
-        "leaf_dropout": c.leaf_dropout}, "graphs": graphs, "outputs": outputs});
+        "leaf_dropout": c.leaf_dropout, "logit_cap": c.logit_cap}, "graphs": graphs, "outputs": outputs});
     fs::write(out.join("parity.json"), serde_json::to_vec(&fixture).map_err(err)?).map_err(err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_container_round_trips_as_version_2() {
+        let capped = initial_e_state_with_v1(crate::entities_graph_v1::p2_capped_config_v1(), 5);
+        assert_eq!(u32::from_le_bytes(capped[8..12].try_into().unwrap()), 2);
+        let state = decode_e_state_v1(&capped).unwrap();
+        assert_eq!(state.model.config().logit_cap, 10.0);
+        assert_eq!(state.model.config().leaf_dropout, 0.0);
+        assert_eq!(encode_e_state_v1(&state), capped);
+        let plain = initial_e_state_v1(5);
+        assert_eq!(u32::from_le_bytes(plain[8..12].try_into().unwrap()), 1);
+        assert_eq!(plain.len() + 4, capped.len());
+    }
 
     #[test]
     fn container_round_trips() {

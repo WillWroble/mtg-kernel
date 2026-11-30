@@ -35,6 +35,9 @@ class Config:
     decision_row: int
     embed_std: float
     leaf_dropout: float
+    # Policy logits are cap * tanh(logit / cap); 0 is none (the Rust
+    # ConfigV1::logit_cap, container version 2).
+    logit_cap: float = 0.0
 
 
 class Layout:
@@ -224,6 +227,8 @@ class EntitiesNet(nn.Module):
             x = self._block(b, x, None, *p.global_pairs)
         z = self._norm(x, lay.final_norm)
         logits = self._linear(F.relu(self._linear(z[p.candidates], lay.policy[0])), lay.policy[1]).squeeze(-1)
+        if c.logit_cap > 0:
+            logits = c.logit_cap * torch.tanh(logits / c.logit_cap)
         score = self._linear(F.relu(self._linear(z[p.players], lay.value[0])), lay.value[1]).squeeze(-1)
         values = torch.tanh((score * p.signs).view(p.count, 2).sum(1))
         return logits, values

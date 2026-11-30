@@ -20,6 +20,9 @@
 # (python/tools/entities_gpu_v1/server.py, log in ROOT/server.log), started
 # here under the same deadline.
 #
+# ENTITIES_RECIPE=RECIPE (e.g. p2-capped) switches the entities arm to a
+# fresh lineage of that recipe once (switch_entities_recipe).
+#
 # GPU=1 is the GPU version of the run: both arms play and train on the GPU
 # in PyTorch with MERGE (default 16) of the schedule's updates as one update
 # of 10*MERGE games, at learning rate LR (default 4e-4), one collection
@@ -82,6 +85,35 @@ run_arms() {
     return "$failed"
 }
 
+# Once per ROOT and RECIPE (ENTITIES_RECIPE, an entities_init_v1 recipe):
+# a fresh entities initial state of RECIPE (seed 1) becomes the entities
+# source in ROOT/sources.json (net-8's source is untouched), and the
+# entities arm's blocks and every evaluation so far move to
+# ROOT/before-RECIPE, so the entities arm trains again from block 1 and the
+# milestone evaluations compare the new lineage.
+switch_entities_recipe() {
+    local recipe=$1 before="$ROOT/before-$1" path
+    [ -e "$before/switched" ] && return 0
+    mkdir -p "$before" "$ROOT/sources"
+    path="$ROOT/sources/entities-initial-$recipe.bin"
+    target/release/entities_init_v1 init "$path" 1 "$recipe"
+    python3 - "$ROOT/sources.json" "$path" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+sources, path = Path(sys.argv[1]), Path(sys.argv[2])
+data = json.loads(sources.read_text())
+data["entities"]["e_learner"]["initial"] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+partial = sources.with_name(sources.name + ".partial")
+partial.write_text(json.dumps(data) + "\n")
+partial.replace(sources)
+PY
+    local item
+    for item in "$ROOT/entities" "$ROOT"/eval-block-* "$ROOT"/eval-e*; do
+        [ -e "$item" ] && mv "$item" "$before/"
+    done
+    echo "$(date -u) switched the entities arm to $recipe" > "$before/switched"
+}
+
 # The workflow itself, run under the deadline by `main`.
 workflow() {
     ROOT=$(realpath -m "$1")
@@ -125,6 +157,9 @@ workflow() {
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
         mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
     fi
+    if [ -n "${ENTITIES_RECIPE:-}" ]; then
+        switch_entities_recipe "$ENTITIES_RECIPE"
+    fi
 
     if [ "${ENTITIES_GPU:-0}" = 1 ]; then
         # The server end to end on its device first (against a CPU forward).
@@ -135,6 +170,19 @@ workflow() {
         # One server for the entities net; in GPU mode a second one for
         # net-8 (the learner arm's net and the entities arm's net-8 opponent).
         local names=(entities) servers="" name _
+        # The entities recipe's PyTorch forward against the Rust one (whose
+        # forward scores the evaluations) on a stored game's graphs.
+        local game
+        game=$(find "$ROOT" -path '*/seat-0/episode-0000.json' -print -quit)
+        if [ -n "$game" ]; then
+            rm -rf "$ROOT/parity-fixture"
+            target/release/entities_init_v1 parity "$game" "$ROOT/parity-fixture" 200 "${ENTITIES_RECIPE:-p2}"
+            python3 python/tools/entities_gpu_v1/parity_check.py "$ROOT/parity-fixture" --device cuda \
+                > "$ROOT/parity_check.log" 2>&1 || {
+                echo "the entities PyTorch/Rust parity check failed; see $ROOT/parity_check.log" >&2
+                return 1
+            }
+        fi
         if [ "${GPU:-0}" = 1 ]; then
             python3 python/tools/entities_gpu_v1/net8_check.py --device cuda > "$ROOT/net8_check.log" 2>&1 || {
                 echo "the net-8 GPU check failed; see $ROOT/net8_check.log" >&2

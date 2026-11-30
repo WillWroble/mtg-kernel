@@ -96,6 +96,23 @@ def main() -> int:
                   for k, (lo, hi) in enumerate(p.ranges))
         gap = max(gap, max(abs(replies[k]["value"] - float(want_values[k])) for k in range(len(graphs))))
         checks["8 concurrent scores match a direct batched forward"] = gap < 1e-5
+        # A capped config (logit_cap): version 2 containers that round-trip,
+        # scores equal to the capped direct forward and within the cap.
+        capped_config = Config(**{**CONFIG.__dict__, "logit_cap": 0.05})
+        capped_net = EntitiesNet(capped_config, net.flat.detach().clone())
+        capped_raw = server.write_container(capped_config, 0, net.flat.detach().numpy(), zeros, zeros)
+        capped_sha = hashlib.sha256(capped_raw).hexdigest()
+        ask(path, {"op": "load", "state": capped_sha}, [("container", "u1", np.frombuffer(capped_raw, np.uint8))])
+        capped_reply = ask(path, {"op": "score", "state": capped_sha}, graph_arrays(graphs[0]))
+        with torch.no_grad():
+            capped_want, _ = capped_net(plan(graphs[:1], capped_config, "cpu"))
+        round_trip = server.read_container(capped_raw)
+        checks["a capped container is version 2, round-trips, and scores within its cap"] = (
+            struct.unpack_from("<I", capped_raw, 8)[0] == 2 and struct.unpack_from("<I", raw, 8)[0] == 1
+            and len(capped_raw) == len(raw) + 4 and round_trip[0].logit_cap == np.float32(0.05)
+            and server.write_container(round_trip[0], 0, *round_trip[2:]) == capped_raw
+            and max(abs(a - b) for a, b in zip(capped_reply["logits"], capped_want.tolist())) < 1e-6
+            and all(abs(x) <= 0.05 for x in capped_reply["logits"]))
         checks["a wrong state is refused"] = "error" in ask(path, {"op": "score", "state": "0" * 64},
                                                              graph_arrays(graphs[0]))
         offsets = lambda key: np.cumsum([0] + [len(g[key]) for g in graphs]).astype(np.uint32)

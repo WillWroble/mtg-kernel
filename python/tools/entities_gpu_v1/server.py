@@ -90,13 +90,21 @@ def train_chunks(graphs: list[dict]) -> list[tuple[int, int]]:
 
 
 def read_container(raw: bytes):
-    if raw[:8] != MAGIC or struct.unpack_from("<I", raw, 8)[0] != 1:
+    """Version 1, or version 2 with the logit cap after the leaf dropout
+    (the Rust ``decode_e_state_v1``)."""
+    version = struct.unpack_from("<I", raw, 8)[0] if raw[:8] == MAGIC else None
+    if version not in (1, 2):
         raise ValueError("not an entities train-state container")
     sizes = struct.unpack_from("<9Q", raw, 12)
     embed_std, leaf_dropout = struct.unpack_from("<2f", raw, 84)
-    step = struct.unpack_from("<Q", raw, 92)[0]
-    config = Config(**dict(zip(CONFIG_FIELDS, sizes)), embed_std=embed_std, leaf_dropout=leaf_dropout)
-    floats = np.frombuffer(raw, "<f4", offset=100)
+    logit_cap = struct.unpack_from("<f", raw, 92)[0] if version == 2 else 0.0
+    if (version == 1) != (logit_cap == 0.0) or not logit_cap >= 0.0:
+        raise ValueError("invalid entities logit cap")
+    header = 100 + 4 * (version == 2)
+    step = struct.unpack_from("<Q", raw, header - 8)[0]
+    config = Config(**dict(zip(CONFIG_FIELDS, sizes)), embed_std=embed_std, leaf_dropout=leaf_dropout,
+                    logit_cap=logit_cap)
+    floats = np.frombuffer(raw, "<f4", offset=header)
     n = len(floats) // 3
     if len(floats) != 3 * n:
         raise ValueError("entities container length")
@@ -104,8 +112,12 @@ def read_container(raw: bytes):
 
 
 def write_container(config: Config, step: int, values, m, v) -> bytes:
-    head = MAGIC + struct.pack("<I", 1) + struct.pack("<9Q", *(getattr(config, f) for f in CONFIG_FIELDS))
-    head += struct.pack("<2f", config.embed_std, config.leaf_dropout) + struct.pack("<Q", step)
+    """Version 2 for a capped config, else version 1, byte for byte as the
+    Rust ``encode_e_state_v1``."""
+    capped = config.logit_cap != 0.0
+    head = MAGIC + struct.pack("<I", 2 if capped else 1) + struct.pack("<9Q", *(getattr(config, f) for f in CONFIG_FIELDS))
+    head += struct.pack("<2f", config.embed_std, config.leaf_dropout)
+    head += (struct.pack("<f", config.logit_cap) if capped else b"") + struct.pack("<Q", step)
     return head + b"".join(np.ascontiguousarray(x, "<f4").tobytes() for x in (values, m, v))
 
 

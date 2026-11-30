@@ -60,6 +60,21 @@ pub fn p2_config_v1() -> ConfigV1 {
     ConfigV1::p2_v1(LEAF_VOCAB, EDGE_VOCAB, DECISION_ROW)
 }
 
+/// [`p2_config_v1`] without leaf dropout and with capped policy logits
+/// (`ConfigV1::p2_capped_v1`).
+pub fn p2_capped_config_v1() -> ConfigV1 {
+    ConfigV1::p2_capped_v1(LEAF_VOCAB, EDGE_VOCAB, DECISION_ROW)
+}
+
+/// A recipe by name: `p2` or `p2-capped`.
+pub fn recipe_config_v1(name: &str) -> Result<ConfigV1, String> {
+    match name {
+        "p2" => Ok(p2_config_v1()),
+        "p2-capped" => Ok(p2_capped_config_v1()),
+        other => Err(format!("unknown entities recipe {other:?} (p2 or p2-capped)")),
+    }
+}
+
 fn argmax(row: &[f32]) -> usize {
     (0..row.len()).fold(0, |best, i| if row[i] > row[best] { i } else { best })
 }
