@@ -224,10 +224,33 @@ The full server check passes: 11 checks. The Rust library type-checks.
 
 Confirmed in source that packed scores now honor the server batch limit and that remote scoring defaults to a fixed GPU backend when enabled. Adaptive fallback requires an explicit threshold.
 
-### Open · High · Resuming silently ignores a changed learning rate or merge size
+### Fixed · High · Resuming silently ignores a changed learning rate or merge size
 
 With the native driver stubbed, I created an unfinished block with merge 16 and learning rate 0.0004, then requested merge 8 and 0.0002 in the same directory. The wrapper passed the original 160-game iterations and 0.0004 rate to the driver. Its compatibility check compares worker counts and memory bounds, so the native manifest only sees the old config. Compare the requested effective recipe with the saved block before reuse and explicitly report a mismatch. Test each setting changing independently. [Resume logic](https://github.com/WillWroble/mtg-kernel/blob/fc4c45d306/python/tools/entities_compare_v1.py#L155-L180)
 
-### Open · Medium · The first net-8 update can fail on a batch without edges or action references
+### Fixed · Medium · The first net-8 update can fail on a batch without edges or action references
 
 The batched forward skips the corresponding encoder when that feature set is empty throughout the batch. Its gradients remain None, so PyTorch Adam skips those parameters and does not initialize their moments on the first step. Checkpoint serialization then indexes every parameter's state for exp_avg and exp_avg_sq. Supply zero gradients where the native dense optimizer expects them and test a first update with no edges or references, followed by a resumed update that uses both. Check parameter and moment parity in both steps. This finding is from source inspection. [Optional encoders](https://github.com/WillWroble/mtg-kernel/blob/fc4c45d306/python/tools/entities_gpu_v1/net8.py#L134-L147) · [Optimizer and serialization](https://github.com/WillWroble/mtg-kernel/blob/fc4c45d306/python/tools/entities_gpu_v1/server.py#L408-L435)
+
+Fix `cd8b1c512`, for both findings:
+
+- **Recipe on resume:** the wrapper builds the config this invocation's recipe would write: workers, bounds, merge, learning rate and source. It restarts an unfinished block whose saved config differs at all, reporting `"restart": "changed config"`, so the compatibility check no longer depends on a list of fields.
+
+  Check, with a stub native driver: an unfinished block written with merge 16, rate 4e-4, 160 workers, one preparation worker and a 4096 MiB bound. Re-requesting each setting changed alone restarts it:
+
+  | Changed setting | Result |
+  |---|---|
+  | merge 8 | restart |
+  | rate 2e-4 | restart |
+  | 80 workers | restart |
+  | 8 preparation workers | restart |
+  | 2048 MiB bound | restart |
+  | a prepared-tensor bound | restart |
+  | nothing | no restart |
+
+- **First net-8 update without edges or refs:** before the Adam step, `net8_train` gives every parameter a gradient, zero where unused. Unused encoders get their moments created on the first step and decayed afterwards, as in the dense Rust Adam.
+
+  Check (`net8_check.py`): a first update (step 0, zero moments) whose six decisions have no edges and no action refs, then a resumed update with both. Every parameter and both moments match the dense reference after each step. With the previous `server.py` the same check fails.
+
+Result: as expected. The full net-8 check passes: 8 checks.
+
