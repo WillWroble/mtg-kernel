@@ -32,7 +32,8 @@ CLI:
       The entities arm's block-N checkpoint against the net-8 arm's on the
       baseline's panel (``panel_cases``: every ordered deck pair, 12 dev
       seeds, both seats; 1,944 games; with --opponent-blocks K, net-8's
-      block K instead, in ROOT/eval-eN-nK), collected by
+      block K instead, in ROOT/eval-eN-nK; with --opponent-arm entities, the
+      entities arm's block K, in ROOT/eval-eN-eK), collected by
       ``expanded_deck_training_v1`` (PATH). Writes the entities win rate
       overall and per deck with 95% intervals to --out, atomically, only for
       the complete panel; a draw counts half.
@@ -237,9 +238,11 @@ def evaluate(args: argparse.Namespace) -> None:
     if args.blocks < 1 or against < 1:
         raise SystemExit(f"checkpoint blocks must be positive, not {args.blocks} and {against}")
     learner = arm_source(sources, "entities", args.root, args.blocks)
-    opponent = arm_source(sources, "net8", args.root, against)
-    # A pinned net-8 block gets its own directory, never a milestone's.
-    name = f"eval-block-{args.blocks:02d}" if against == args.blocks else f"eval-e{args.blocks:02d}-n{against:02d}"
+    opponent = arm_source(sources, args.opponent_arm, args.root, against)
+    # Any other pairing than a milestone's gets its own directory.
+    tag = "n" if args.opponent_arm == "net8" else "e"
+    milestone = against == args.blocks and args.opponent_arm == "net8"
+    name = f"eval-block-{args.blocks:02d}" if milestone else f"eval-e{args.blocks:02d}-{tag}{against:02d}"
     root = args.root.resolve() / name
     root.mkdir(parents=True, exist_ok=True)
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
@@ -255,7 +258,7 @@ def evaluate(args: argparse.Namespace) -> None:
     expected = len(ndb.panel_cases())
     if len(scores) != expected:
         raise SystemExit(f"the panel has {len(scores)} games, not {expected}")
-    report = {"entities_vs_net8": win_rate(scores),
+    report = {f"entities_vs_{args.opponent_arm}": win_rate(scores),
               "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
     partial = args.out.with_name(args.out.name + ".partial")
     partial.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
@@ -288,7 +291,9 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--binary", type=Path, required=True)
     eval_parser.add_argument("--out", type=Path, required=True)
     eval_parser.add_argument("--opponent-blocks", type=int,
-                             help="net-8's block to play (default: the entities block)")
+                             help="the opponent's block (default: the entities block)")
+    eval_parser.add_argument("--opponent-arm", choices=("net8", "entities"), default="net8",
+                             help="the opponent's arm (entities: an earlier entities checkpoint)")
     args = parser.parse_args(argv)
     (run if args.op == "run" else evaluate)(args)
     return 0
