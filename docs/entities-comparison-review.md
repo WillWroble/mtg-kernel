@@ -202,10 +202,20 @@ Result: as expected.
 
 Confirmed in source that the pod launcher passes the checked budget directly to timeout and that the wide-stage exit trap terminates and reaps its server. The launcher passed Bash syntax checking. This pass traced the new Rust-to-Python scoring path in source. PyTorch was unavailable in the review environment.
 
-### Open · Medium · Packed scores bypass the server's configured batch limit
+### Fixed · Medium · Packed scores bypass the server's configured batch limit
 
 The Rust collector can pack 1,024 graphs per request. The server applies `--max-batch` to the older single-score queue, but its new `score_batch` handler sends the entire request through one forward pass. A server configured for smaller GPU memory can exceed its limit and fail collection. Split packed requests into forwards within the configured limit and concatenate outputs in request order. Check a three-graph request with a limit of two and assert both the largest forward size and output order. [Client limit](https://github.com/WillWroble/mtg-kernel/blob/c26f062aab/mtg-kernel/src/entities_remote_v1.rs#L40-L45) · [Server dispatch](https://github.com/WillWroble/mtg-kernel/blob/c26f062aab/python/tools/entities_gpu_v1/server.py#L348-L375)
 
-### Open · Medium · Thread timing now chooses the scoring backend for a seeded decision
+### Fixed · Medium · Thread timing now chooses the scoring backend for a seeded decision
 
 With remote scoring enabled, a process-wide counter decides whether each decision runs on CPU or GPU. Identical seeded inputs can cross the threshold differently as unrelated game threads enter or finish. The parity check allows numerical differences, so even recorded values can vary, and close action probabilities can change a sampled trajectory. For reproducible collection, select a fixed scoring backend per run or episode and record it. Keep adaptive routing explicit for throughput measurements. Test the same seeded episode with background scoring load below and above the threshold. [Scoring dispatch](https://github.com/WillWroble/mtg-kernel/blob/c26f062aab/mtg-kernel/src/entities_net_v1.rs#L816-L827) · [Parity criterion](https://github.com/WillWroble/mtg-kernel/blob/c26f062aab/python/tools/entities_gpu_v1/parity_check.py#L32-L43)
+
+Fix `402c41faa`, for both findings:
+
+- **Batch limit:** `score_batch` splits a packed request into forwards of at most `--max-batch` graphs and concatenates their outputs in request order. Check (`server_check.py`, CPU): three graphs with a limit of two give forwards of sizes `[2, 1]` (recorded by a pre-forward hook), and the logits and values match a direct forward in order.
+- **Scoring backend:** routing scores by load is now opt-in. With remote scoring on and `MTG_ENTITIES_REMOTE_MIN` unset, which is the default, every score goes to the server, whatever the other threads are doing. The `ActiveV1` guard reports busy unconditionally then, so the load test you asked for has nothing to vary in that mode. Only with the variable set does the CPU take scores while fewer than N are in flight. The module documentation says that mode is for throughput measurements only.
+- **Recording:** the GPU pod's wide stage runs pure GPU, plus one explicitly labelled `gpu-160-hybrid` run with the variable set. Each run's scoring environment is recorded in `wide.jsonl` (stub check: four runs, each with its exact variables).
+- **Not claimed:** GPU scoring is not bit-reproducible even with a fixed backend, because CUDA scatter-adds are unordered and batch composition varies with timing. A seeded GPU episode is reproducible in distribution, not bitwise.
+
+The full server check passes: 11 checks. The Rust library type-checks.
+
