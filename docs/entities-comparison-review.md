@@ -304,3 +304,15 @@ The batch scorer returns the same missing-state error to every job in a failed b
 
 Fix `8872ff0fa`: a resend now asks the server whether it holds the net, under the process-wide upload lock, and uploads only if not. When a refused batch sends all its scorers to resend, the first to take the lock uploads and the others find the net held. Each then scores once more, so every caller still gets its score. The upload count per eviction is one. That follows from the lock ordering and is type-checked; this session has no way to run the Rust client concurrently against a live server.
 
+
+## Follow-up review through `386941356b`
+
+Confirmed in source that concurrent net-8 eviction retries check whether the server already holds the state while holding the upload lock. Only the first recovery caller needs to resend the weights.
+
+### Open · High · Re-selecting a previously used recipe silently trains the wrong lineage
+
+I ran the real switch function with a stub initializer in a temporary root. Requesting `p2-capped → p2 → p2-capped` left `sources.json` pointing at the plain p2 container on the third call. The marker records that a switch happened sometime in the past. It does not identify the active source. Compare the requested recipe against the active source before returning, and use a distinct archive per transition or explicitly reject an unsupported switch before training. Test both repeated identical requests and switching back. [Recipe switch](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L93-L115)
+
+### Open · Medium · GPU parity can check the wrong recipe on resume
+
+After a capped switch, an invocation that omits ENTITIES_RECIPE keeps the capped source in the manifest. When a stored game exists, the parity command independently defaults to plain p2 and can pass without exercising the capped forward used by the run. Read the parity configuration from the active pinned container. Check a capped run resumed without an environment override and assert that its parity fixture has logit cap 10 and zero leaf dropout. [Source selection](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L157-L163) · [Parity invocation](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L175-L184)
