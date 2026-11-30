@@ -1,6 +1,6 @@
 """The GPU server end to end on any device, without Rust: a small container,
 a load, concurrent scores (which must batch and agree with a direct
-forward), a wrong-state refusal, one training step whose container
+forward), a packed score_batch (likewise), a wrong-state refusal, one training step whose container
 round-trips with its step incremented, and a failed publication that a retry
 does not step twice.
 
@@ -103,6 +103,11 @@ def main() -> int:
                   for n, d, _ in graph_arrays(graphs[0])]
         packed += [("nodes_offsets", "<u4", offsets("node_type")), ("edges_offsets", "<u4", offsets("edges")),
                    ("candidates_offsets", "<u4", offsets("candidates"))]
+        batched = ask(path, {"op": "score_batch", "state": sha}, packed)
+        checks["a packed score_batch matches a direct batched forward"] = (
+            len(batched["logits"]) == len(want_logits) and len(batched["values"]) == len(graphs)
+            and max(abs(a - b) for a, b in zip(batched["logits"], want_logits.tolist())) < 1e-5
+            and max(abs(a - float(b)) for a, b in zip(batched["values"], want_values)) < 1e-5)
         rows = [{"group": k // 2, "first": k % 2 == 0, "selected": k % 2, "advantage": 0.5 - k / 8,
                  "value_target": 0.3} for k in range(len(graphs))]
         def train(out: Path) -> dict:

@@ -17,7 +17,11 @@ the header's arrays back to back (``arrays``: [name, dtype, count] in order).
 Requests (``op``):
   held   {state}: {held}, whether the server holds that state.
   load   {state} + the container's bytes: holds that state.
-  score  {state} + one graph's arrays: {logits, value}.
+  score  {state} + one graph's arrays: {logits, value} (batched with other
+         connections' scores by the server).
+  score_batch {state} + graphs packed as for train (no rows): {logits,
+         values}, every graph's logits concatenated in order (the client
+         batches).
   train  {state, container_out, lr, value_coefficient, seed, groups, rows}
          + the rows' graphs packed with offsets: trains one Adam step, writes
          container_out, and returns {state, policy_term, value_term, loss}.
@@ -260,6 +264,42 @@ def dropout_masks(graphs: list[dict], rows: list[dict], config: Config, seed: in
     return masks
 
 
+def packed_graphs(arrays: dict) -> list[dict]:
+    """The graphs of a packed request: each array concatenated over the
+    graphs, with ``nodes``/``edges``/``candidates`` offsets."""
+    offsets = {name: arrays[name + "_offsets"].astype(np.int64) for name in ("nodes", "edges", "candidates")}
+    graphs = []
+    for k in range(len(offsets["nodes"]) - 1):
+        n0, n1 = offsets["nodes"][k:k + 2]
+        e0, e1 = offsets["edges"][k:k + 2]
+        c0, c1 = offsets["candidates"][k:k + 2]
+        graphs.append({"node_type": arrays["node_type"][n0:n1], "leaf_row": arrays["leaf_row"][n0:n1],
+                       "leaf_value": arrays["leaf_value"][n0:n1],
+                       "edges": arrays["edges"][3 * e0:3 * e1].reshape(-1, 3),
+                       "candidates": arrays["candidates"][c0:c1]})
+    return graphs
+
+
+def score_batch(model: Model, header: dict, arrays: dict) -> dict:
+    """The held state's outputs on a packed batch of graphs, in one forward:
+    every graph's logits concatenated in order, and one value per graph."""
+    graphs = packed_graphs(arrays)
+    STATS.batch(len(graphs))
+    with model.lock, torch.no_grad():
+        net = model.get(header["state"]).net
+        t0 = time.perf_counter()
+        p = plan(graphs, net.c, model.device)
+        t1 = time.perf_counter()
+        logits, values = net(p)
+        logits, values = logits.cpu(), values.cpu()
+        t2 = time.perf_counter()
+    reply = {"logits": logits.tolist(), "values": values.tolist()}
+    STATS.add("plan", t1 - t0)
+    STATS.add("forward", t2 - t1)
+    STATS.add("unpack", time.perf_counter() - t2)
+    return reply
+
+
 def train(model: Model, header: dict, arrays: dict) -> dict:
     with model.lock:
         try:
@@ -275,16 +315,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     """One update of the held ``header["state"]`` (under ``model.lock``)."""
     held = model.get(header["state"])
     net, config, opt = held.net, held.net.c, held.opt
-    offsets = {name: arrays[name + "_offsets"].astype(np.int64) for name in ("nodes", "edges", "candidates")}
-    graphs = []
-    for k in range(len(offsets["nodes"]) - 1):
-        n0, n1 = offsets["nodes"][k:k + 2]
-        e0, e1 = offsets["edges"][k:k + 2]
-        c0, c1 = offsets["candidates"][k:k + 2]
-        graphs.append({"node_type": arrays["node_type"][n0:n1], "leaf_row": arrays["leaf_row"][n0:n1],
-                       "leaf_value": arrays["leaf_value"][n0:n1],
-                       "edges": arrays["edges"][3 * e0:3 * e1].reshape(-1, 3),
-                       "candidates": arrays["candidates"][c0:c1]})
+    graphs = packed_graphs(arrays)
     rows, batch = header["rows"], header["groups"]
     masks = dropout_masks(graphs, rows, config, header["seed"])
     opt.zero_grad(set_to_none=True)
@@ -339,6 +370,11 @@ def serve(path: str, device: str, max_batch: int, wait: float, stats: float | No
                         STATS.add("reply_wait", got - put)
                         send_json(self.request, answer)
                         STATS.add("send", time.perf_counter() - got)
+                    elif header["op"] == "score_batch":
+                        answer = score_batch(model, header, arrays)
+                        sent = time.perf_counter()
+                        send_json(self.request, answer)
+                        STATS.add("send", time.perf_counter() - sent)
                     elif header["op"] == "held":
                         send_json(self.request, {"held": model.held(header["state"])})
                     elif header["op"] == "load":

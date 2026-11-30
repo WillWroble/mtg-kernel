@@ -11,14 +11,30 @@
 //!
 //! Framing (the server's): a little-endian u32 header length, a JSON header,
 //! then the header's `arrays` ([name, dtype, count]) back to back. Each
-//! thread keeps one connection, so concurrent collection threads' requests
-//! batch together on the server.
+//! thread keeps one connection.
+//!
+//! Scores batch here, not on the server: collection threads hand their
+//! graphs to [`BATCHERS_V1`] batcher threads, which send each batch as one
+//! packed `score_batch` (one request per batch instead of one per decision,
+//! so the server's Python threads do not contend per decision). A batcher
+//! takes what is waiting, and what arrives within `MTG_ENTITIES_BATCH_WAIT_US`
+//! (default 200) microseconds, up to [`MAX_BATCH_V1`] graphs.
 
 use crate::entities_net_v1::EntityGraphV1;
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Batcher threads: one batch can be packed and sent while another is on
+/// the GPU.
+const BATCHERS_V1: usize = 2;
+/// The most graphs in one batch.
+const MAX_BATCH_V1: usize = 1024;
 
 /// The server's socket, if one is configured.
 pub(crate) fn server_v1() -> Option<String> {
@@ -97,16 +113,127 @@ pub(crate) fn load_v1(state: &str, container: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The held state's (logits, value) of one graph.
-pub(crate) fn score_v1(state: &str, g: &EntityGraphV1) -> Result<(Vec<f32>, f32), String> {
-    let reply = request(json!({"op": "score", "state": state}), graph_arrays(g))?;
-    let logits = reply["logits"].as_array().ok_or("entities server: no logits")?;
-    let logits = logits.iter().map(|x| x.as_f64().map(|v| v as f32)).collect::<Option<Vec<f32>>>();
-    let value = reply["value"].as_f64().map(|v| v as f32);
-    match (logits, value) {
-        (Some(logits), Some(value)) => Ok((logits, value)),
-        _ => Err("entities server: malformed score reply".into()),
+/// Graphs' arrays (each [`graph_arrays`]) packed as the server reads packed
+/// requests: each array concatenated, with node, edge and candidate offsets.
+fn packed_v1<P: AsRef<[ArrayV1]>>(parts: &[P]) -> Vec<ArrayV1> {
+    let names = [("node_type", "u1"), ("leaf_row", "<u4"), ("leaf_value", "<f4"), ("edges", "<u4"), ("candidates", "<u4")];
+    let mut packed: Vec<ArrayV1> = names
+        .into_iter()
+        .enumerate()
+        .map(|(k, (name, dtype))| {
+            let bytes: Vec<u8> = parts.iter().flat_map(|p| p.as_ref()[k].3.iter().copied()).collect();
+            (name, dtype, parts.iter().map(|p| p.as_ref()[k].2).sum(), bytes)
+        })
+        .collect();
+    let mut offsets = [vec![0u32], vec![0u32], vec![0u32]];
+    for p in parts {
+        let p = p.as_ref();
+        // Nodes, edges (three u32 each), candidates.
+        for (o, n) in offsets.iter_mut().zip([p[0].2, p[3].2 / 3, p[4].2]) {
+            o.push(o.last().unwrap() + n as u32);
+        }
     }
+    for (name, values) in ["nodes_offsets", "edges_offsets", "candidates_offsets"].into_iter().zip(&offsets) {
+        packed.push((name, "<u4", values.len(), le(values, |x| x.to_le_bytes().to_vec())));
+    }
+    packed
+}
+
+/// One graph waiting to be scored, and where its (logits, value) go.
+struct ScoreJobV1 {
+    state: String,
+    arrays: Vec<ArrayV1>,
+    candidates: usize,
+    reply: SyncSender<Result<(Vec<f32>, f32), String>>,
+}
+
+/// The queue the batcher threads take from (started on first use).
+fn jobs_v1() -> &'static Sender<ScoreJobV1> {
+    static JOBS: OnceLock<Sender<ScoreJobV1>> = OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (jobs, queue) = mpsc::channel();
+        let queue = Arc::new(Mutex::new(queue));
+        let wait = std::env::var("MTG_ENTITIES_BATCH_WAIT_US").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        for _ in 0..BATCHERS_V1 {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || batcher_v1(&queue, Duration::from_micros(wait)));
+        }
+        jobs
+    })
+}
+
+/// Takes the waiting jobs (holding the queue, so batchers take turns) and
+/// scores them, one request per state.
+fn batcher_v1(queue: &Mutex<Receiver<ScoreJobV1>>, wait: Duration) {
+    loop {
+        let jobs = {
+            let queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(first) = queue.recv() else { return };
+            let mut jobs = vec![first];
+            let deadline = Instant::now() + wait;
+            while jobs.len() < MAX_BATCH_V1 {
+                match queue.try_recv() {
+                    Ok(job) => jobs.push(job),
+                    Err(_) => match queue.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(job) => jobs.push(job),
+                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                    },
+                }
+            }
+            jobs
+        };
+        let mut by_state: BTreeMap<String, Vec<ScoreJobV1>> = BTreeMap::new();
+        for job in jobs {
+            by_state.entry(job.state.clone()).or_default().push(job);
+        }
+        for (state, jobs) in by_state {
+            let scored = score_batch_v1(&state, &jobs);
+            for (job, result) in jobs.into_iter().zip(scored) {
+                // A collection thread that gave up is not an error here.
+                let _ = job.reply.send(result);
+            }
+        }
+    }
+}
+
+/// One `score_batch` request: each job's result, in order.
+fn score_batch_v1(state: &str, jobs: &[ScoreJobV1]) -> Vec<Result<(Vec<f32>, f32), String>> {
+    let parts: Vec<&[ArrayV1]> = jobs.iter().map(|job| job.arrays.as_slice()).collect();
+    let split = || -> Result<Vec<(Vec<f32>, f32)>, String> {
+        let reply = request(json!({"op": "score_batch", "state": state}), packed_v1(&parts))?;
+        let floats = |key: &str| -> Option<Vec<f32>> {
+            reply[key].as_array()?.iter().map(|x| x.as_f64().map(|v| v as f32)).collect()
+        };
+        let (Some(logits), Some(values)) = (floats("logits"), floats("values")) else {
+            return Err("entities server: malformed score_batch reply".into());
+        };
+        if values.len() != jobs.len() || logits.len() != jobs.iter().map(|job| job.candidates).sum::<usize>() {
+            return Err("entities server: score_batch reply has the wrong shape".into());
+        }
+        let mut rest = logits.as_slice();
+        Ok(jobs
+            .iter()
+            .zip(values)
+            .map(|(job, value)| {
+                let (mine, tail) = rest.split_at(job.candidates);
+                rest = tail;
+                (mine.to_vec(), value)
+            })
+            .collect())
+    };
+    match split() {
+        Ok(scored) => scored.into_iter().map(Ok).collect(),
+        Err(error) => jobs.iter().map(|_| Err(error.clone())).collect(),
+    }
+}
+
+/// The held state's (logits, value) of one graph, scored in a batch with
+/// the other collection threads' graphs.
+pub(crate) fn score_v1(state: &str, g: &EntityGraphV1) -> Result<(Vec<f32>, f32), String> {
+    let (reply, answer) = mpsc::sync_channel(1);
+    let job = ScoreJobV1 { state: state.into(), arrays: graph_arrays(g), candidates: g.candidates.len(), reply };
+    jobs_v1().send(job).map_err(|_| "entities batcher stopped".to_string())?;
+    answer.recv().map_err(|_| "entities batcher dropped a score".to_string())?
 }
 
 /// One training row: a substep's graph and its loss inputs.
@@ -131,27 +258,8 @@ pub(crate) fn train_v1(
     seed: u64,
     out: &std::path::Path,
 ) -> Result<Value, String> {
-    let mut packed: Vec<ArrayV1> = Vec::new();
-    let mut offsets = [vec![0u32], vec![0u32], vec![0u32]];
-    let mut parts: Vec<Vec<ArrayV1>> = Vec::new();
-    for row in rows {
-        let g = row.graph;
-        offsets[0].push(offsets[0].last().unwrap() + g.node_type.len() as u32);
-        offsets[1].push(offsets[1].last().unwrap() + g.edges.len() as u32);
-        offsets[2].push(offsets[2].last().unwrap() + g.candidates.len() as u32);
-        parts.push(graph_arrays(g));
-    }
-    for (k, (name, dtype)) in [("node_type", "u1"), ("leaf_row", "<u4"), ("leaf_value", "<f4"), ("edges", "<u4"), ("candidates", "<u4")]
-        .into_iter()
-        .enumerate()
-    {
-        let bytes: Vec<u8> = parts.iter().flat_map(|p| p[k].3.iter().copied()).collect();
-        let count = parts.iter().map(|p| p[k].2).sum();
-        packed.push((name, dtype, count, bytes));
-    }
-    for (name, values) in ["nodes_offsets", "edges_offsets", "candidates_offsets"].into_iter().zip(&offsets) {
-        packed.push((name, "<u4", values.len(), le(values, |x| x.to_le_bytes().to_vec())));
-    }
+    let parts: Vec<Vec<ArrayV1>> = rows.iter().map(|row| graph_arrays(row.graph)).collect();
+    let packed = packed_v1(&parts);
     let meta: Vec<Value> = rows
         .iter()
         .map(|r| json!({"group": r.group, "first": r.first, "selected": r.selected,

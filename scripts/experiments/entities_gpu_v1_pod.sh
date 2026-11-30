@@ -80,6 +80,7 @@ wide() {
     mkdir -p "$OUT/wide"
     [ -s "$OUT/wide/sources.json" ] || target/release/entities_init_v1 sources "$OUT/wide/sources" 1 > "$OUT/wide/sources.json"
     rm -f "$OUT/wide.jsonl" "$OUT/wide/entities.sock"
+    python3 python/tools/entities_gpu_v1/server_check.py --device cuda > "$OUT/wide/server_check.json"
     python3 python/tools/entities_gpu_v1/server.py --socket "$OUT/wide/entities.sock" --max-batch 1024 --stats 10 \
         > "$OUT/wide/server.log" 2>&1 &
     local server=$! _
