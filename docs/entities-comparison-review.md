@@ -266,3 +266,11 @@ The Rust client remembers every uploaded hash for the process lifetime, while th
 ### Open · Medium · CPU teacher updates can be recorded as GPU updates
 
 Setting MTG_NET8_SERVER for scoring changes the backend label on the shared update receipt. The soft-target teacher path, for example, still calls its CPU training routine before the remote-training branch is reached. Its receipt then attributes the optimizer step to PyTorch GPU. Set the label from the branch that actually performed the update. Test a CPU teacher update and a plain remote GAE update with the same server environment and assert their distinct backend labels. [CPU teacher dispatch](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/mtg-kernel/src/expanded_deck_training_v1.rs#L7570-L7588) · [Receipt construction](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/mtg-kernel/src/expanded_deck_training_v1.rs#L8112-L8116)
+
+## Follow-up review through `1e46f4ec6a`
+
+Checked the evaluation CLI with checkpoint lookup and collection stubbed. Entities block 7 defaults to net-8 block 7 in `eval-block-07`. An explicit opponent block 2 selects net-8 block 2 in `eval-e07-n02`.
+
+### Open · Medium · An explicit opponent block of zero silently selects a different checkpoint
+
+With `--blocks 7 --opponent-blocks 0`, the same check selected net-8 block 7 and the ordinary milestone directory. The integer parser accepts zero and the truth-value fallback treats it as an omitted argument. Reject nonpositive checkpoint block numbers before lookup and apply the default only when the argument is absent. Cover omitted, positive, zero, and negative values and verify invalid requests never start collection. [Checkpoint selection](https://github.com/WillWroble/mtg-kernel/blob/1e46f4ec6a/python/tools/entities_compare_v1.py#L234-L243)
