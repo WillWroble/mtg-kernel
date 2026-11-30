@@ -272,3 +272,24 @@ Fix `a57877847`, for both findings:
 - **Evicted net-8:** when a score fails with the server's refusal, "server does not hold state", the Rust client (`collector_score_v1`) sends the net's parameters again, even though this process sent them before, then scores once more. Check (`net8_check.py`, against the server): after nine further net-8 loads, scoring the first returns that refusal; once it is sent again, it scores 4 decisions. The Rust retry is type-checked only: the Rust test build does not fit this session's memory.
 - **Backend label:** the update receipt takes its backend from the branch that ran. `trained_remotely` is set only by the remote GAE arm; every other branch, CPU teacher updates included, keeps `native-cpu-sequential` with or without `MTG_NET8_SERVER`. Validation accepts the remote label only on a receipt that names it, in a process with the server configured. The environment now only admits the raised bound. This is a source change, type-checked; I could not run a Rust test of a teacher update under the server environment here.
 
+## Follow-up review through `1e46f4ec6a`
+
+Checked the evaluation CLI with checkpoint lookup and collection stubbed. Entities block 7 defaults to net-8 block 7 in `eval-block-07`. An explicit opponent block 2 selects net-8 block 2 in `eval-e07-n02`.
+
+### Fixed · Medium · An explicit opponent block of zero silently selects a different checkpoint
+
+With `--blocks 7 --opponent-blocks 0`, the same check selected net-8 block 7 and the ordinary milestone directory. The integer parser accepts zero and the truth-value fallback treats it as an omitted argument. Reject nonpositive checkpoint block numbers before lookup and apply the default only when the argument is absent. Cover omitted, positive, zero, and negative values and verify invalid requests never start collection. [Checkpoint selection](https://github.com/WillWroble/mtg-kernel/blob/1e46f4ec6a/python/tools/entities_compare_v1.py#L234-L243)
+
+Fix (this merge commit): net-8's block defaults to the entities block only when `--opponent-blocks` is absent. A block number below 1, for either net, exits before any checkpoint lookup or collection.
+
+Check, with lookup and collection stubbed, `--blocks 7`:
+
+| `--opponent-blocks` | Result |
+|---|---|
+| omitted | net-8 block 7, `eval-block-07` |
+| 2 | net-8 block 2, `eval-e07-n02` |
+| 0 | refused: "must be positive", no lookups |
+| -3 | refused: "must be positive", no lookups |
+
+Result: as expected.
+

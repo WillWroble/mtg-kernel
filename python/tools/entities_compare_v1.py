@@ -233,8 +233,10 @@ def same_pair(out: Path, learner: dict, opponent: dict) -> bool:
 
 def evaluate(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
+    against = args.blocks if args.opponent_blocks is None else args.opponent_blocks
+    if args.blocks < 1 or against < 1:
+        raise SystemExit(f"checkpoint blocks must be positive, not {args.blocks} and {against}")
     learner = arm_source(sources, "entities", args.root, args.blocks)
-    against = args.opponent_blocks or args.blocks
     opponent = arm_source(sources, "net8", args.root, against)
     # A pinned net-8 block gets its own directory, never a milestone's.
     name = f"eval-block-{args.blocks:02d}" if against == args.blocks else f"eval-e{args.blocks:02d}-n{against:02d}"
