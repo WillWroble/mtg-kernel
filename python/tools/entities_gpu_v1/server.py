@@ -93,7 +93,9 @@ class Stats:
     decoding a request), queue (a score request waiting for its batch),
     reply_wait (a handler waiting for its score, queue included), send;
     the batcher's gather (filling a batch), plan, forward (including the copy
-    back), unpack (logits to lists and replies); train."""
+    back), unpack (logits to lists and replies); train, and its parts
+    train_unpack, train_masks, train_plan, train_backward (forward, loss and
+    backward), train_step_write (the Adam step and the container)."""
 
     def __init__(self, every: float | None):
         self.every, self.lock = every, threading.Lock()
@@ -315,17 +317,27 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     """One update of the held ``header["state"]`` (under ``model.lock``)."""
     held = model.get(header["state"])
     net, config, opt = held.net, held.net.c, held.opt
+    t0 = time.perf_counter()
     graphs = packed_graphs(arrays)
     rows, batch = header["rows"], header["groups"]
+    t1 = time.perf_counter()
     masks = dropout_masks(graphs, rows, config, header["seed"])
+    STATS.add("train_unpack", t1 - t0)
+    STATS.add("train_masks", time.perf_counter() - t1)
     opt.zero_grad(set_to_none=True)
     policy_term = value_term = 0.0
     coefficient = header["value_coefficient"]
     for lo in range(0, len(graphs), TRAIN_BATCH):
         hi = min(lo + TRAIN_BATCH, len(graphs))
-        policy, value = gae_loss(net, plan(graphs[lo:hi], config, model.device, masks[lo:hi]), rows[lo:hi], batch)
+        t0 = time.perf_counter()
+        p = plan(graphs[lo:hi], config, model.device, masks[lo:hi])
+        t1 = time.perf_counter()
+        policy, value = gae_loss(net, p, rows[lo:hi], batch)
         (policy + coefficient * value).backward()
         policy_term, value_term = policy_term + policy.item(), value_term + value.item()
+        STATS.add("train_plan", t1 - t0)
+        STATS.add("train_backward", time.perf_counter() - t1)
+    t0 = time.perf_counter()
     for group in opt.param_groups:
         group["lr"] = header["lr"]
     opt.step()
@@ -337,6 +349,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     partial = out.with_name(out.name + ".partial")
     partial.write_bytes(raw)
     partial.replace(out)
+    STATS.add("train_step_write", time.perf_counter() - t0)
     # The trained state replaces the one it came from (now stale).
     model.states.pop(header["state"])
     sha = hashlib.sha256(raw).hexdigest()
