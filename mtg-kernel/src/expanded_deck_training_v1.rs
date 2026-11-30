@@ -277,9 +277,14 @@ impl ExpandedUpdateBackendV1 {
         s_parallel_workers: Option<usize>,
     ) -> Result<(), String> {
         self.validate_v1()?;
+        // A net-8 update trained on the PyTorch server names that backend;
+        // every other update (the entities update too, which runs beside a
+        // net-8 server for its opponent) keeps the CPU's.
+        let remote = numerical_backend_v1();
+        let backend = if document["numerical_backend"] == remote { remote } else { "native-cpu-sequential" };
         let mut expected = json!({
             "schema":"mtg-kernel-expanded-deck-update/v1",
-            "numerical_backend":numerical_backend_v1()
+            "numerical_backend":backend
         });
         self.record_update_execution_v1(&mut expected);
         // Older prepared S updates used serial learner math. Their original
