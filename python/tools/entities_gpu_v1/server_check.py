@@ -133,9 +133,12 @@ def main() -> int:
         # so the moments are compared to a tolerance scaled to their size.
         retry = server.read_container(new)
         close = lambda a, b: np.allclose(a, b, rtol=1e-2, atol=1e-6 * float(np.abs(b).max()))
+        moved = float(np.abs(retry[2] - net.flat.detach().numpy()).max())
+        retry_detail = {"steps": [clean[1], retry[1]], "max_parameter_move": moved,
+                        "moment_max_abs_gap": [float(np.abs(a - b).max()) for a, b in zip(clean[3:], retry[3:])],
+                        "moment_max_abs": [float(np.abs(b).max()) for b in retry[3:]]}
         checks["the retry equals a clean update"] = (
-            clean[1] == retry[1] == 1 and float(np.abs(retry[2] - net.flat.detach().numpy()).max()) <= 1e-3 * 1.001
-            and all(close(a, b) for a, b in zip(clean[3:], retry[3:])))
+            clean[1] == retry[1] == 1 and moved <= 1e-3 * 1.001 and all(close(a, b) for a, b in zip(clean[3:], retry[3:])))
         config, step, values, m, v = server.read_container(new)
         checks["train writes the next container, step 1"] = (
             "error" not in trained and step == 1
@@ -145,7 +148,7 @@ def main() -> int:
         checks["the old state is dropped, the new one held"] = (
             ask(path, {"op": "held", "state": sha}, [])["held"] is False
             and ask(path, {"op": "held", "state": trained["state"]}, [])["held"] is True)
-    print(json.dumps({"checks": checks, "score_gap": gap, "train": trained}, indent=1))
+    print(json.dumps({"checks": checks, "score_gap": gap, "train": trained, "retry": retry_detail}, indent=1))
     return 0 if all(checks.values()) else 1
 
 
