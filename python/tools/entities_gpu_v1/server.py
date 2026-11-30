@@ -21,7 +21,7 @@ Requests (``op``):
          connections' scores by the server).
   score_batch {state} + graphs packed as for train (no rows): {logits,
          values}, every graph's logits concatenated in order (the client
-         batches).
+         batches; forwards of at most --max-batch graphs).
   train  {state, container_out, lr, value_coefficient, seed, groups, rows}
          + the rows' graphs packed with offsets: trains one Adam step, writes
          container_out, and returns {state, policy_term, value_term, loss}.
@@ -282,24 +282,29 @@ def packed_graphs(arrays: dict) -> list[dict]:
     return graphs
 
 
-def score_batch(model: Model, header: dict, arrays: dict) -> dict:
-    """The held state's outputs on a packed batch of graphs, in one forward:
-    every graph's logits concatenated in order, and one value per graph."""
+def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dict:
+    """The held state's outputs on a packed batch of graphs, in forwards of
+    at most ``max_batch`` graphs: every graph's logits concatenated in
+    order, and one value per graph."""
     graphs = packed_graphs(arrays)
-    STATS.batch(len(graphs))
-    with model.lock, torch.no_grad():
-        net = model.get(header["state"]).net
-        t0 = time.perf_counter()
-        p = plan(graphs, net.c, model.device)
-        t1 = time.perf_counter()
-        logits, values = net(p)
-        logits, values = logits.cpu(), values.cpu()
-        t2 = time.perf_counter()
-    reply = {"logits": logits.tolist(), "values": values.tolist()}
-    STATS.add("plan", t1 - t0)
-    STATS.add("forward", t2 - t1)
-    STATS.add("unpack", time.perf_counter() - t2)
-    return reply
+    logits, values = [], []
+    for lo in range(0, len(graphs), max_batch):
+        part = graphs[lo:lo + max_batch]
+        STATS.batch(len(part))
+        with model.lock, torch.no_grad():
+            net = model.get(header["state"]).net
+            t0 = time.perf_counter()
+            p = plan(part, net.c, model.device)
+            t1 = time.perf_counter()
+            out = net(p)
+            out = [x.cpu() for x in out]
+            t2 = time.perf_counter()
+        logits += out[0].tolist()
+        values += out[1].tolist()
+        STATS.add("plan", t1 - t0)
+        STATS.add("forward", t2 - t1)
+        STATS.add("unpack", time.perf_counter() - t2)
+    return {"logits": logits, "values": values}
 
 
 def train(model: Model, header: dict, arrays: dict) -> dict:
@@ -384,7 +389,7 @@ def serve(path: str, device: str, max_batch: int, wait: float, stats: float | No
                         send_json(self.request, answer)
                         STATS.add("send", time.perf_counter() - got)
                     elif header["op"] == "score_batch":
-                        answer = score_batch(model, header, arrays)
+                        answer = score_batch(model, header, arrays, max_batch)
                         sent = time.perf_counter()
                         send_json(self.request, answer)
                         STATS.add("send", time.perf_counter() - sent)

@@ -108,6 +108,24 @@ def main() -> int:
             len(batched["logits"]) == len(want_logits) and len(batched["values"]) == len(graphs)
             and max(abs(a - b) for a, b in zip(batched["logits"], want_logits.tolist())) < 1e-5
             and max(abs(a - float(b)) for a, b in zip(batched["values"], want_values)) < 1e-5)
+        # The limit splits a packed request: three graphs with a limit of
+        # two are two forwards, at most two graphs each, outputs in order.
+        sizes = []
+        local = server.Model("cpu")
+        local.states[sha] = server.State(raw, "cpu")
+        local.states[sha].net.register_forward_pre_hook(lambda _, args: sizes.append(args[0].count))
+        three = [(n, d, np.concatenate([a for g in graphs[:3] for nn, _, a in graph_arrays(g) if nn == n]))
+                 for n, d, _ in graph_arrays(graphs[0])]
+        three_offsets = lambda key: np.cumsum([0] + [len(g[key]) for g in graphs[:3]]).astype(np.uint32)
+        three = {n: a for n, _, a in three}
+        three.update(nodes_offsets=three_offsets("node_type"), edges_offsets=three_offsets("edges"),
+                     candidates_offsets=three_offsets("candidates"))
+        split = server.score_batch(local, {"state": sha}, three, 2)
+        want3 = p.ranges[2][1]
+        checks["a packed request splits at the batch limit, in order"] = (
+            sizes == [2, 1] and len(split["values"]) == 3
+            and max(abs(a - b) for a, b in zip(split["logits"], want_logits[:want3].tolist())) < 1e-5
+            and max(abs(a - float(b)) for a, b in zip(split["values"], want_values[:3])) < 1e-5)
         rows = [{"group": k // 2, "first": k % 2 == 0, "selected": k % 2, "advantage": 0.5 - k / 8,
                  "value_target": 0.3} for k in range(len(graphs))]
         def train(out: Path) -> dict:

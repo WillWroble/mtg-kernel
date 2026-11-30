@@ -21,10 +21,13 @@
 //! (default 200) microseconds, up to [`MAX_BATCH_V1`] graphs.
 //!
 //! A small batch costs the GPU about as much as a large one (kernel
-//! launches), more than the cached CPU forward: so a score goes to the
-//! server only while at least `MTG_ENTITIES_REMOTE_MIN` (default 16) scores
-//! are in progress at once ([`ActiveV1`]), and is computed here otherwise
-//! (the tail of a collection, when few games are left).
+//! launches), more than the cached CPU forward. With
+//! `MTG_ENTITIES_REMOTE_MIN=N` set, a score goes to the server only while at
+//! least N scores are in progress at once ([`ActiveV1`]), and is computed
+//! here otherwise (the tail of a collection, when few games are left). That
+//! makes each decision's backend depend on other threads' timing, so it is
+//! for throughput measurements only; unset (the default), every score goes
+//! to the server.
 
 use crate::entities_net_v1::EntityGraphV1;
 use serde_json::{json, Value};
@@ -243,11 +246,10 @@ static ACTIVE_V1: AtomicUsize = AtomicUsize::new(0);
 
 impl ActiveV1 {
     pub(crate) fn enter() -> Self {
-        static MIN: OnceLock<usize> = OnceLock::new();
-        let min = *MIN.get_or_init(|| {
-            std::env::var("MTG_ENTITIES_REMOTE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
-        });
-        Self { busy: ACTIVE_V1.fetch_add(1, Ordering::Relaxed) + 1 >= min }
+        static MIN: OnceLock<Option<usize>> = OnceLock::new();
+        let min = *MIN.get_or_init(|| std::env::var("MTG_ENTITIES_REMOTE_MIN").ok().and_then(|v| v.parse().ok()));
+        let active = ACTIVE_V1.fetch_add(1, Ordering::Relaxed) + 1;
+        Self { busy: min.is_none_or(|min| active >= min) }
     }
 
     /// Whether enough scores are in progress for the server to pay off.
