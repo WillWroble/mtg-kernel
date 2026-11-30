@@ -97,13 +97,14 @@ workflow() {
         for arm in $ARMS; do
             ARM_WORKERS[$arm]=$(( 10 * merge ))
         done
-        # A wide update's trajectories exceed the default 512 MiB bound (a few
-        # MB per game); net-8 raises it on prepared updates, the entities
+        # A wide update's trajectories exceed the default 512 MiB bound (several
+        # MB per game, more as games lengthen), so both arms take the driver's
+        # largest (4096 MiB); net-8 raises it on prepared updates, the entities
         # update on its own.
         ARM_ARGS[net8]="--merge $merge --learning-rate $lr --preparation-workers 8 --max-batch-mebibytes 4096 \
 --max-prepared-mebibytes 4096 \
 --driver-arg=--gpu-exact-inference --driver-arg=0 --driver-arg=--gpu-exact-learner --driver-arg=0"
-        ARM_ARGS[entities]="--merge $merge --learning-rate $lr --max-batch-mebibytes $(( 8 * 10 * merge < 4096 ? 8 * 10 * merge : 4096 ))"
+        ARM_ARGS[entities]="--merge $merge --learning-rate $lr --max-batch-mebibytes 4096"
     elif [ "$ARMS" = "net8 entities" ]; then
         ARM_WORKERS[net8]=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
         ARM_WORKERS[entities]=$(( $(nproc) > ARM_WORKERS[net8] + 1 ? $(nproc) - ARM_WORKERS[net8] : 1 ))

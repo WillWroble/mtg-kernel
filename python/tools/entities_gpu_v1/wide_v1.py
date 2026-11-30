@@ -2,8 +2,7 @@
 every ``merge`` consecutive updates of the nine-deck block (10 games each)
 become one update of ``10 * merge`` games, collected by ``workers`` threads
 at once, so remote scoring batches up to that many decisions. A wide
-update's trajectory bound is raised with it (8 MiB per game, at most the
-driver's 4096 MiB).
+update's trajectory bound is the driver's largest (4096 MiB).
 
     python wide_v1.py --sources SOURCES.json --block B --merge K
         --workers W --updates U --out CONFIG.json --output-directory DIR
@@ -28,9 +27,9 @@ MAX_BATCH_MEBIBYTES = 4096  # the native driver's ceiling
 def wide_config(source: dict, fixed: dict, block: int, merge: int, workers: int, native: Path,
                 updates: int | None = None) -> dict:
     decks = Path(compare.__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-    # An entities game's trajectory is a few MB; the default bound (512 MiB)
-    # holds about 100 games.
-    bound = min(MAX_BATCH_MEBIBYTES, max(512, 8 * 10 * merge)) if merge > 1 else None
+    # An entities game's trajectory is several MB, more as games lengthen; the
+    # default bound (512 MiB) holds about 100 games.
+    bound = MAX_BATCH_MEBIBYTES if merge > 1 else None
     config = compare.block_config(source, fixed, block, decks, workers, native, merge, max_batch_mebibytes=bound)
     config["iterations"] = config["iterations"][:updates]
     return config
