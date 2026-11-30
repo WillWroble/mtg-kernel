@@ -419,8 +419,14 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
         STATS.add("train_plan", t1 - t0)
         STATS.add("train_backward", time.perf_counter() - t1)
     t0 = time.perf_counter()
+    # The Rust Adam is dense: a parameter with no gradient this step (an
+    # encoder no decision in the batch used, the anchored bias) still has its
+    # moments decayed, and created on the first step.
+    for p in params:
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
     bias = net.scorer[2].bias
-    bias.grad = torch.zeros_like(bias)
+    bias.grad.zero_()
     opt.step()
     with torch.no_grad():
         bias.fill_(header["anchor"])

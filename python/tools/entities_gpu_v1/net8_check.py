@@ -194,7 +194,64 @@ def server_checks(net: Net8, decisions: list, want: list, rng: np.random.Generat
         checks["reported loss terms are the update's sums"] = (
             "error" not in trained and len(trained["selected"]) == len(rows)
             and abs(trained["loss"] - (trained["policy_sum"] + c * trained["value_sum"]) / groups) < 1e-5)
+        checks.update(first_step_checks(path, Path(tmp), rng))
     return checks
+
+
+def train_twice_reference(net: Net8, steps: list, lr: float, c: float) -> list:
+    """The reference's (params, m, v) after each of ``steps`` (decisions, rows, groups), from step 0."""
+    params = list(net.parameters())
+    m = [torch.zeros_like(p) for p in params]
+    v = [torch.zeros_like(p) for p in params]
+    out = []
+    for k, (decisions, rows, groups) in enumerate(steps):
+        p_next, m, v = reference_step(net, decisions, rows, groups, lr, c, k, m, v)
+        with torch.no_grad():
+            for p, value in zip(params, p_next):
+                p.copy_(value)
+        out.append((p_next, m, v))
+    return out
+
+
+def first_step_checks(path: str, tmp: Path, rng: np.random.Generator) -> dict:
+    """A first update (step 0, zero moments) whose decisions have no edges and
+    no action refs, then a resumed update with both: every parameter and
+    moment matches the dense reference after each, so the unused encoders'
+    moments exist after the first step and decay in the second."""
+    net = Net8()
+    net.reset_seeded_parameters(11)
+    bare = []
+    for k in range(6):
+        d = decision(rng, 1)
+        for key, width in (("edge_features", 41), ("action_ref_features", 25)):
+            d[key] = np.zeros((0, width), np.float32)
+        for key in ("edge_source_indices", "edge_target_indices", "action_ref_action_indices", "action_ref_node_indices"):
+            d[key] = np.zeros(0, np.int64)
+        bare.append(d)
+    full = [decision(rng, 3) for _ in range(6)]
+    row = lambda d, g: {"group": g, "first": True, "selected": int(rng.integers(0, len(d["action_features"]))),
+                        "advantage": float(rng.normal()), "value_target": float(rng.normal())}
+    steps = [(bare, [row(d, g) for g, d in enumerate(bare)], 6), (full, [row(d, g) for g, d in enumerate(full)], 6)]
+    lr, c = 1e-3, 0.5
+    reference = train_twice_reference(Net8(net.flat()), steps, lr, c)
+    flat_of = lambda xs: torch.cat([x.reshape(-1) for x in xs]).numpy()
+    values = net.flat().numpy()
+    first = second = np.zeros_like(values)
+    anchor = float(net.scorer[2].bias.detach()[0])
+    ok = []
+    for k, ((decisions, rows, groups), (want_p, want_m, want_v)) in enumerate(zip(steps, reference)):
+        out = tmp / f"step-{k}.bin"
+        reply = ask(path, {"op": "net8_train", "lr": lr, "value_coefficient": c, "step": k, "groups": groups,
+                           "rows": rows, "anchor": anchor, "out": str(out)},
+                    {"values": values, "first_moments": first, "second_moments": second, **packed(decisions)})
+        if "error" in reply:
+            ok.append(False)
+            break
+        values, first, second = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1).copy()
+        ok.append(float(np.abs(values - flat_of(want_p)).max()) < 1e-5
+                  and np.allclose(first, flat_of(want_m), rtol=1e-3, atol=1e-8)
+                  and np.allclose(second, flat_of(want_v), rtol=1e-3, atol=1e-11))
+    return {"a first step without edges or refs, then one with both, match the dense reference": len(ok) == 2 and all(ok)}
 
 
 if __name__ == "__main__":

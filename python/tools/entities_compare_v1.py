@@ -155,21 +155,19 @@ def run(args: argparse.Namespace) -> None:
         if not (native / "completion.json").exists():
             path = root / f"block-{block:02d}.config.json"
             # An unfinished block this run cannot resume restarts from its
-            # starting checkpoint with a fresh config: one with other workers
-            # or bounds, or one the driver refuses to resume (started by a
+            # starting checkpoint with a fresh config: one other than this
+            # invocation's recipe would write (workers, bounds, merge, learning
+            # rate, source), or one the driver refuses to resume (started by a
             # build of another commit or tree).
+            config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
+                                  args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
+                                  args.max_prepared_mebibytes)
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-            knobs = (("preparation_workers", 1, args.preparation_workers), ("collection_workers", 1, args.workers),
-                     ("max_trajectory_batch_mebibytes", None, args.max_batch_mebibytes),
-                     ("max_prepared_tensor_mebibytes", None, args.max_prepared_mebibytes))
-            if old is not None and any(old.get(key, default) != value for key, default, value in knobs):
-                restart(args.arm, block, path, native, "incompatible config")
+            if old is not None and old != config:
+                restart(args.arm, block, path, native, "changed config")
             limit = [] if args.max_new_iterations is None else ["--max-new-iterations", str(args.max_new_iterations)]
             for attempt in range(2):
                 if not path.exists():
-                    config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
-                                          args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
-                                          args.max_prepared_mebibytes)
                     path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
                 print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
                 if resumed([str(args.binary), str(path), *args.driver_arg, *limit]):
