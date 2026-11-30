@@ -1896,7 +1896,11 @@ fn update_command(
             teacher: options.teacher_options_v1(index),
             output_directory,
         }
-    } else if config.preparation_workers == 1 {
+    } else if config.preparation_workers == 1
+        && config.max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES
+    {
+        // A raised bound with one worker (an entities run) needs the prepared
+        // command, the one that carries the bound.
         ExpandedTrainingCommandV1::Update {
             card_semantics: config.card_semantics.clone(),
             line_b: config.line_b.clone(),
@@ -3301,6 +3305,20 @@ mod tests {
         .unwrap();
         entities.validate_v1().unwrap();
         assert_eq!(entities.trajectory_batch_bytes_v1(), 2048 << 20);
+        let command = |config: &NativeExpandedTrainingRunV1| {
+            update_command(config, 0, &config.initial_source, vec![], std::env::temp_dir().join("update"))
+        };
+        assert!(matches!(
+            command(&entities),
+            ExpandedTrainingCommandV1::UpdatePrepared {
+                preparation_workers: 1,
+                max_trajectory_batch_mebibytes: 2048,
+                ..
+            }
+        ));
+        let mut default_entities = entities.clone();
+        default_entities.max_trajectory_batch_mebibytes = DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES;
+        assert!(matches!(command(&default_entities), ExpandedTrainingCommandV1::Update { .. }));
         let mut manifest = json!({});
         record_collection_execution(&raised, &mut manifest);
         assert_eq!(manifest["max_trajectory_batch_mebibytes"], json!(2048));

@@ -438,7 +438,9 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     // replay's preparation telemetry, so the entities arm runs serial updates
     // (preparation workers 1); the gradient still uses every core.
     ensure(
-        preparation_workers.is_none(),
+        // Some(1) is a serial update sent as a prepared command, which is
+        // how a raised trajectory bound reaches it.
+        matches!(preparation_workers, None | Some(1)),
         "an entities update replays nothing: run it with preparation_workers 1",
     )?;
     let replay_started = std::time::Instant::now();
