@@ -293,3 +293,11 @@ Check, with lookup and collection stubbed, `--blocks 7`:
 
 Result: as expected.
 
+
+## Follow-up review through `54fab478f8`
+
+Confirmed with stubbed checkpoint lookup and collection that opponent blocks 0 and −1 are rejected before lookup, and that entities block 7 against entities block 2 uses `eval-e07-e02`. Source inspection confirms the receipt now follows the optimizer branch and an evicted net-8 hash triggers one reload and score retry.
+
+### Open · Medium · One evicted batch can trigger a checkpoint upload per scoring thread
+
+The batch scorer returns the same missing-state error to every job in a failed batch. Each caller invokes `held_v1(..., true)`, serializes and hashes the parameters, then unconditionally uploads them under the process-wide lock. With 160 callers missing the same checkpoint, this can mean 160 serialized uploads even though the first restored it. Coalesce recovery per server and hash, or retry once for the whole failed batch. With concurrent requests for an evicted state, count the uploads and verify every caller receives its score. The existing eviction check covers one reload. This finding is from source inspection. [Upload lock](https://github.com/WillWroble/mtg-kernel/blob/54fab478f8/mtg-kernel/src/net8_remote_v1.rs#L63-L75) · [Per-caller retry](https://github.com/WillWroble/mtg-kernel/blob/54fab478f8/mtg-kernel/src/net8_remote_v1.rs#L144-L155)
