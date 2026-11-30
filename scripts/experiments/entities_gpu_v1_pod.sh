@@ -15,7 +15,9 @@
 #          times each: CPU, 10 games per update (the comparison's recipe);
 #          GPU server, 160 games in one update on 160 threads; and GPU, 320
 #          games in one update on 320 threads (wide_v1.py; seconds per game
-#          in wide.jsonl).
+#          in wide.jsonl; the server's timings every 10 s in
+#          wide/server.log and, where ptrace is allowed, py-spy profiles of
+#          the 320-game run in wide/py-spy-*.txt).
 # Results and this log are under /workspace/bench (serve them on port 8000
 # to read them). The pod then stays up for reading, after a failure too,
 # until MAX_HOURS from the start, and is stopped.
@@ -83,11 +85,18 @@ wide() {
     mkdir -p "$OUT/wide"
     [ -s "$OUT/wide/sources.json" ] || target/release/entities_init_v1 sources "$OUT/wide/sources" 1 > "$OUT/wide/sources.json"
     rm -f "$OUT/wide.jsonl" "$OUT/wide/entities.sock"
-    python3 python/tools/entities_gpu_v1/server.py --socket "$OUT/wide/entities.sock" --max-batch 1024 > "$OUT/wide/server.log" 2>&1 &
+    python3 python/tools/entities_gpu_v1/server.py --socket "$OUT/wide/entities.sock" --max-batch 1024 --stats 10 \
+        > "$OUT/wide/server.log" 2>&1 &
     local server=$! _
     for _ in $(seq 120); do [ -S "$OUT/wide/entities.sock" ] && break; sleep 1; done
     wide_run cpu-10 1 10 16
     wide_run gpu-160 16 160 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
+    # A sampling profile of the server during the widest run (optional: the
+    # container may not allow ptrace): every thread, then the GIL holder.
+    pip install -q py-spy > /dev/null 2>&1 || true
+    (sleep 20; py-spy record --nonblocking -d 60 -r 50 -f raw -o "$OUT/wide/py-spy-all.txt" --pid "$server" --idle;
+     py-spy record --nonblocking -d 60 -r 50 -f raw -o "$OUT/wide/py-spy-gil.txt" --pid "$server" --gil) \
+        > "$OUT/wide/py-spy.log" 2>&1 &
     wide_run gpu-320 32 320 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
     kill "$server" || true
 }

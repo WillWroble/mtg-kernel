@@ -2,6 +2,10 @@
 every collection thread, and the update's GAE loss and Adam step.
 
     python server.py --socket PATH [--device cuda] [--max-batch 256] [--wait-us 300]
+        [--stats SECONDS]
+
+``--stats`` logs the server's timings every that many seconds (a JSON line
+on stdout per window with any requests; see ``Stats``).
 
 The Rust side (``e_learner_v1``, with ``MTG_ENTITIES_SERVER=PATH``) connects
 over a Unix socket. The train-state container (``MTGENT1``, written by Rust's
@@ -30,6 +34,7 @@ import socketserver
 import struct
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -76,12 +81,65 @@ def recv_exact(conn: socket.socket, n: int) -> bytes:
     return b"".join(chunks)
 
 
+class Stats:
+    """The server's timings over a window: seconds and counts per stage,
+    summed over threads (handler stages overlap, so they can exceed the
+    window), and the scoring batch sizes. Stages: client_gap (a connection
+    waiting for its next request: the client's own time), recv (reading and
+    decoding a request), queue (a score request waiting for its batch),
+    reply_wait (a handler waiting for its score, queue included), send;
+    the batcher's gather (filling a batch), plan, forward (including the copy
+    back), unpack (logits to lists and replies); train."""
+
+    def __init__(self, every: float | None):
+        self.every, self.lock = every, threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        self.seconds, self.counts, self.sizes = Counter(), Counter(), Counter()
+        self.started = time.perf_counter()
+
+    def add(self, stage: str, seconds: float) -> None:
+        if self.every:
+            with self.lock:
+                self.seconds[stage] += seconds
+                self.counts[stage] += 1
+
+    def batch(self, size: int) -> None:
+        if self.every:
+            with self.lock:
+                self.sizes[size] += 1
+
+    def run(self) -> None:
+        while True:
+            time.sleep(self.every)
+            with self.lock:
+                if self.counts:
+                    batches = sum(self.sizes.values())
+                    print(json.dumps({
+                        "window_s": round(time.perf_counter() - self.started, 2),
+                        "seconds": {k: round(v, 3) for k, v in sorted(self.seconds.items())},
+                        "counts": dict(sorted(self.counts.items())),
+                        "batches": batches,
+                        "mean_batch": round(sum(k * v for k, v in self.sizes.items()) / max(batches, 1), 1),
+                        "max_batch": max(self.sizes, default=0)}), flush=True)
+                self.reset()
+
+
+STATS = Stats(None)
+
+
 def recv_message(conn: socket.socket):
-    header = json.loads(recv_exact(conn, struct.unpack("<I", recv_exact(conn, 4))[0]))
+    start = time.perf_counter()
+    size = struct.unpack("<I", recv_exact(conn, 4))[0]
+    arrived = time.perf_counter()
+    STATS.add("client_gap", arrived - start)
+    header = json.loads(recv_exact(conn, size))
     arrays = {}
     for name, dtype, count in header.get("arrays", []):
         size = np.dtype(dtype).itemsize * count
         arrays[name] = np.frombuffer(recv_exact(conn, size), dtype)
+    STATS.add("recv", time.perf_counter() - arrived)
     return header, arrays
 
 
@@ -153,12 +211,18 @@ class Batcher(threading.Thread):
     def run(self) -> None:
         while True:
             batch = [self.pending.get()]
-            deadline = time.perf_counter() + self.wait
+            first = time.perf_counter()
+            deadline = first + self.wait
             while len(batch) < self.max_batch:
                 try:
                     batch.append(self.pending.get(timeout=max(0.0, deadline - time.perf_counter())))
                 except queue.Empty:
                     break
+            gathered = time.perf_counter()
+            STATS.add("gather", gathered - first)
+            STATS.batch(len(batch))
+            for request in batch:
+                STATS.add("queue", gathered - request[3])
             by_state: dict[str, list] = {}
             for request in batch:
                 by_state.setdefault(request[0], []).append(request)
@@ -166,14 +230,21 @@ class Batcher(threading.Thread):
                 try:
                     with self.model.lock, torch.no_grad():
                         net = self.model.get(sha).net
-                        p = plan([g for _, g, _ in requests], net.c, self.model.device)
+                        t0 = time.perf_counter()
+                        p = plan([request[1] for request in requests], net.c, self.model.device)
+                        t1 = time.perf_counter()
                         logits, values = net(p)
-                        logits, values = logits.cpu().tolist(), values.cpu().tolist()
-                    for k, (_, _, reply) in enumerate(requests):
+                        logits, values = logits.cpu(), values.cpu()
+                        t2 = time.perf_counter()
+                        logits, values = logits.tolist(), values.tolist()
+                    for k, request in enumerate(requests):
                         lo, hi = p.ranges[k]
-                        reply.put({"logits": logits[lo:hi], "value": values[k]})
+                        request[2].put({"logits": logits[lo:hi], "value": values[k]})
+                    STATS.add("plan", t1 - t0)
+                    STATS.add("forward", t2 - t1)
+                    STATS.add("unpack", time.perf_counter() - t2)
                 except Exception as error:  # noqa: BLE001 - every waiting client gets the error
-                    for _, _, reply in requests:
+                    for _, _, reply, _ in requests:
                         reply.put({"error": str(error)})
 
 
@@ -243,7 +314,10 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
             "loss": policy_term + coefficient * value_term}
 
 
-def serve(path: str, device: str, max_batch: int, wait: float) -> None:
+def serve(path: str, device: str, max_batch: int, wait: float, stats: float | None = None) -> None:
+    if stats:
+        STATS.every = stats
+        threading.Thread(target=STATS.run, daemon=True).start()
     model = Model(device)
     batcher = Batcher(model, max_batch, wait)
     batcher.start()
@@ -258,15 +332,23 @@ def serve(path: str, device: str, max_batch: int, wait: float) -> None:
                     return
                 try:
                     if header["op"] == "score":
-                        batcher.pending.put((header["state"], graph(arrays), reply))
-                        send_json(self.request, reply.get())
+                        put = time.perf_counter()
+                        batcher.pending.put((header["state"], graph(arrays), reply, put))
+                        answer = reply.get()
+                        got = time.perf_counter()
+                        STATS.add("reply_wait", got - put)
+                        send_json(self.request, answer)
+                        STATS.add("send", time.perf_counter() - got)
                     elif header["op"] == "held":
                         send_json(self.request, {"held": model.held(header["state"])})
                     elif header["op"] == "load":
                         model.load(header["state"], arrays["container"].tobytes())
                         send_json(self.request, {"state": header["state"]})
                     elif header["op"] == "train":
-                        send_json(self.request, train(model, header, arrays))
+                        start = time.perf_counter()
+                        answer = train(model, header, arrays)
+                        STATS.add("train", time.perf_counter() - start)
+                        send_json(self.request, answer)
                     else:
                         send_json(self.request, {"error": f"unknown op {header['op']}"})
                 except Exception as error:  # noqa: BLE001 - reported to the client
@@ -289,8 +371,9 @@ def main() -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-batch", type=int, default=256)
     parser.add_argument("--wait-us", type=int, default=300)
+    parser.add_argument("--stats", type=float, help="log timings every this many seconds")
     args = parser.parse_args()
-    serve(args.socket, args.device, args.max_batch, args.wait_us / 1e6)
+    serve(args.socket, args.device, args.max_batch, args.wait_us / 1e6, args.stats)
 
 
 if __name__ == "__main__":
