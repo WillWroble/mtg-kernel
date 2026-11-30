@@ -259,10 +259,16 @@ Result: as expected. The full net-8 check passes: 8 checks.
 
 Confirmed both preceding fixes in source. Resume compares the full requested block config with the saved one, and net-8 supplies zero gradients for unused parameters before Adam steps.
 
-### Open · High · Net-8 scoring cannot recover an evicted checkpoint
+### Fixed · High · Net-8 scoring cannot recover an evicted checkpoint
 
 The Rust client remembers every uploaded hash for the process lifetime, while the Python server retains only eight states. I exercised the server's Model cache with nine distinct entries and confirmed that looking up the first raises “server does not hold state”. Returning to that checkpoint, even with a new policy slot, skips upload and fails scoring. Reload the named parameters on a cache miss and retry the score once. Test revisiting a checkpoint after nine loads through the Rust client. [Upload decision](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/mtg-kernel/src/net8_remote_v1.rs#L56-L67) · [Server eviction](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/python/tools/entities_gpu_v1/server.py#L219-L248)
 
-### Open · Medium · CPU teacher updates can be recorded as GPU updates
+### Fixed · Medium · CPU teacher updates can be recorded as GPU updates
 
 Setting MTG_NET8_SERVER for scoring changes the backend label on the shared update receipt. The soft-target teacher path, for example, still calls its CPU training routine before the remote-training branch is reached. Its receipt then attributes the optimizer step to PyTorch GPU. Set the label from the branch that actually performed the update. Test a CPU teacher update and a plain remote GAE update with the same server environment and assert their distinct backend labels. [CPU teacher dispatch](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/mtg-kernel/src/expanded_deck_training_v1.rs#L7570-L7588) · [Receipt construction](https://github.com/WillWroble/mtg-kernel/blob/d0861387d8/mtg-kernel/src/expanded_deck_training_v1.rs#L8112-L8116)
+
+Fix `a57877847`, for both findings:
+
+- **Evicted net-8:** when a score fails with the server's refusal, "server does not hold state", the Rust client (`collector_score_v1`) sends the net's parameters again, even though this process sent them before, then scores once more. Check (`net8_check.py`, against the server): after nine further net-8 loads, scoring the first returns that refusal; once it is sent again, it scores 4 decisions. The Rust retry is type-checked only: the Rust test build does not fit this session's memory.
+- **Backend label:** the update receipt takes its backend from the branch that ran. `trained_remotely` is set only by the remote GAE arm; every other branch, CPU teacher updates included, keeps `native-cpu-sequential` with or without `MTG_NET8_SERVER`. Validation accepts the remote label only on a receipt that names it, in a process with the server configured. The environment now only admits the raised bound. This is a source change, type-checked; I could not run a Rust test of a teacher update under the server environment here.
+
