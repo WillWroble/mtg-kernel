@@ -21,12 +21,12 @@
 # here under the same deadline.
 #
 # GPU=1 is the GPU version of the run: both arms play and train on the GPU
-# with MERGE (default 16) of the schedule's updates as one update of
-# 10*MERGE games, at learning rate LR (default 4e-4), one collection thread
-# per game. The entities net plays and trains on the GPU server (as with
-# ENTITIES_GPU=1, scoring there too); net-8 uses the exact CUDA net-8
-# (gpu_exact_v1: --gpu-exact-inference and --gpu-exact-learner, built with
-# the gpu-exact-v1 feature) with prepared updates.
+# in PyTorch with MERGE (default 16) of the schedule's updates as one update
+# of 10*MERGE games, at learning rate LR (default 4e-4), one collection
+# thread per game. The entities net plays and trains on the entities server
+# (as with ENTITIES_GPU=1, scoring there too); net-8 on a second server
+# (MTG_NET8_SERVER, python/tools/entities_gpu_v1/net8.py), which also scores
+# the entities arm's net-8 opponent and the evaluation's net-8.
 set -euo pipefail
 
 # shellcheck source=runpod_stop_v1.sh
@@ -89,21 +89,17 @@ workflow() {
     repo=$(cd "$(dirname "$0")/../.." && pwd)
     ARMS=${ARMS:-net8 entities}
     declare -gA ARM_WORKERS ARM_ARGS
-    local features=()
     if [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
-        features=(--features gpu-exact-v1)
         for arm in $ARMS; do
             ARM_WORKERS[$arm]=$(( 10 * merge ))
         done
         # A wide update's trajectories exceed the default 512 MiB bound (several
         # MB per game, more as games lengthen), so both arms take the driver's
-        # largest (4096 MiB); net-8 raises it on prepared updates, the entities
-        # update on its own.
-        ARM_ARGS[net8]="--merge $merge --learning-rate $lr --preparation-workers 8 --max-batch-mebibytes 4096 \
---max-prepared-mebibytes 4096 \
---driver-arg=--gpu-exact-inference --driver-arg=0 --driver-arg=--gpu-exact-learner --driver-arg=0"
+        # largest (4096 MiB); both updates read their rows directly (one
+        # preparation worker).
+        ARM_ARGS[net8]="--merge $merge --learning-rate $lr --max-batch-mebibytes 4096"
         ARM_ARGS[entities]="--merge $merge --learning-rate $lr --max-batch-mebibytes 4096"
     elif [ "$ARMS" = "net8 entities" ]; then
         ARM_WORKERS[net8]=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
@@ -123,7 +119,7 @@ workflow() {
     # His release profile (one codegen unit, LTO) needs more memory than small
     # pods have; these settings change build cost, not results.
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-        cargo build --release --locked -p mtg-kernel "${features[@]}" \
+        cargo build --release --locked -p mtg-kernel \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
     if [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
@@ -136,22 +132,37 @@ workflow() {
             echo "the entities GPU server check failed; see $ROOT/server_check.log" >&2
             return 1
         fi
-        rm -f "$ROOT/entities.sock"
-        python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/entities.sock" > "$ROOT/server.log" 2>&1 &
-        local server=$!
-        # shellcheck disable=SC2064 # the PID is fixed now
-        trap "status=\$?; kill $server 2> /dev/null || true; wait $server 2> /dev/null || true; exit \$status" EXIT
-        local _
-        for _ in $(seq 120); do
-            [ -S "$ROOT/entities.sock" ] && break
-            sleep 1
-        done
-        if [ ! -S "$ROOT/entities.sock" ]; then
-            echo "the entities GPU server did not start; see $ROOT/server.log" >&2
-            return 1
+        # One server for the entities net; in GPU mode a second one for
+        # net-8 (the learner arm's net and the entities arm's net-8 opponent).
+        local names=(entities) servers="" name _
+        if [ "${GPU:-0}" = 1 ]; then
+            python3 python/tools/entities_gpu_v1/net8_check.py --device cuda > "$ROOT/net8_check.log" 2>&1 || {
+                echo "the net-8 GPU check failed; see $ROOT/net8_check.log" >&2
+                return 1
+            }
+            names+=(net8)
         fi
+        for name in "${names[@]}"; do
+            rm -f "$ROOT/$name.sock"
+            python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/$name.sock" > "$ROOT/$name-server.log" 2>&1 &
+            servers="$servers $!"
+        done
+        # shellcheck disable=SC2064 # the PIDs are fixed now
+        trap "status=\$?; kill $servers 2> /dev/null || true; wait $servers 2> /dev/null || true; exit \$status" EXIT
+        for name in "${names[@]}"; do
+            for _ in $(seq 120); do
+                [ -S "$ROOT/$name.sock" ] && break
+                sleep 1
+            done
+            if [ ! -S "$ROOT/$name.sock" ]; then
+                echo "the $name GPU server did not start; see $ROOT/$name-server.log" >&2
+                return 1
+            fi
+        done
         export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
-        [ "${GPU:-0}" = 1 ] && export MTG_ENTITIES_REMOTE_SCORE=1
+        if [ "${GPU:-0}" = 1 ]; then
+            export MTG_ENTITIES_REMOTE_SCORE=1 MTG_NET8_SERVER="$ROOT/net8.sock"
+        fi
     fi
     local every=${EVAL_EVERY:-$blocks} mark
     if (( every < 1 || blocks % every )); then

@@ -703,6 +703,11 @@ impl NativePolicyValueNetV1 {
         Ok(model)
     }
 
+    /// Whether this is the V8 net with a pairing encoder.
+    pub(crate) fn has_pairing_v1(&self) -> bool {
+        self.pairing.is_some()
+    }
+
     pub(crate) fn config_v1(&self) -> NativePolicyValueModelConfigV1 {
         self.config
     }

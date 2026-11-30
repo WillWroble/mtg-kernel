@@ -671,6 +671,8 @@ pub mod entities_graph_v1;
 pub mod entities_net_v1;
 #[cfg(unix)]
 pub(crate) mod entities_remote_v1;
+#[cfg(unix)]
+pub(crate) mod net8_remote_v1;
 #[cfg(feature = "saved-input-scalar-diagnostic")]
 pub mod saved_input_scalar_diagnostic;
 // Shared cfg(test) helper: gates tests that read machine-local sealed

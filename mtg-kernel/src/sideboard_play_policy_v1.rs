@@ -298,6 +298,10 @@ pub struct FrozenPlayPolicyV1 {
     /// first use by a collector thread with a client (`gpu_exact_v1`).
     #[cfg(feature = "gpu-exact-v1")]
     gpu_exact: crate::gpu_exact_v1::service::PolicySlotV1,
+    /// This net's name on the PyTorch GPU server (`net8_remote_v1`), made
+    /// on first use when `MTG_NET8_SERVER` is set.
+    #[cfg(unix)]
+    net8_remote: crate::net8_remote_v1::SlotV1,
     /// The no-state-digest input contract (`no_state_digest_v1`), or None
     /// for the original inputs. Forks keep it.
     input_contract: Option<InputContractV1>,
@@ -669,6 +673,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -726,6 +732,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -824,6 +832,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -898,6 +908,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -972,6 +984,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -1058,6 +1072,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -1249,6 +1265,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -1346,6 +1364,8 @@ impl FrozenPlayPolicyV1 {
             inference_probe: None,
             #[cfg(feature = "gpu-exact-v1")]
             gpu_exact: Default::default(),
+            #[cfg(unix)]
+            net8_remote: Default::default(),
             seat_rng: [SplitMix64::seed(0), SplitMix64::seed(0)],
             sampling_initialized: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
@@ -1457,6 +1477,8 @@ impl FrozenPlayPolicyV1 {
         self.row_cache = Default::default();
         #[cfg(feature = "gpu-exact-v1")]
         self.gpu_exact.clear();
+        #[cfg(unix)]
+        self.net8_remote.clear();
         Ok(self)
     }
 
@@ -3019,6 +3041,23 @@ impl FrozenPlayPolicyV1 {
             drop(span);
             (ForwardPathV1::Flat, encoded_decision_view_v1(&self.tensor))
         };
+        // With MTG_NET8_SERVER set, net-8 scores on the PyTorch GPU server
+        // (not bit-exact: the update then trains there too).
+        #[cfg(unix)]
+        if path != ForwardPathV1::TransferV8 {
+            if let Some(scored) = crate::net8_remote_v1::collector_score_v1(&mut self.net8_remote, &self.model, &view) {
+                let (logits, value) = scored?;
+                let scores = FrozenPlayDecisionScoresV1 { logits, value };
+                require(
+                    scores.logits.len() == self.owned.actions.len()
+                        && !scores.logits.is_empty()
+                        && scores.logits.iter().all(|x| x.is_finite())
+                        && scores.value.is_finite(),
+                    "invalid frozen inference output",
+                )?;
+                return Ok(scores);
+            }
+        }
         // The exact GPU service gives the CPU forward's bits, so a collector
         // thread with a client may take it; caches and probes keep the CPU
         // path so their counters stay meaningful.

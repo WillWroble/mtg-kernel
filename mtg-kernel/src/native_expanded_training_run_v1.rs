@@ -597,6 +597,14 @@ fn check_saved_collect_command(
         "interrupted attempt collection command differs",
     )
 }
+/// Whether net-8 updates train on the PyTorch GPU server (`MTG_NET8_SERVER`).
+fn remote_net8_v1() -> bool {
+    #[cfg(unix)]
+    return crate::net8_remote_v1::server_v1().is_some();
+    #[cfg(not(unix))]
+    false
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -734,11 +742,13 @@ impl NativeExpandedTrainingRunV1 {
         crate::expanded_deck_training_v1::validate_max_trajectory_batch_mebibytes_v1(
             self.max_trajectory_batch_mebibytes,
         )?;
-        // The entities update reads its rows without preparation, so a wide
-        // entities update (more than 512 MiB of trajectories) may raise it too.
+        // The entities update, and the net-8 update trained on the PyTorch
+        // server (`net8_remote_v1`), read their rows without preparation, so a
+        // wide update (more than 512 MiB of trajectories) may raise it too.
         check(
             self.preparation_workers > 1
                 || self.initial_source.e_learner.is_some()
+                || remote_net8_v1()
                 || self.max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
         )?;

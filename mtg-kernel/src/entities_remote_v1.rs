@@ -57,22 +57,28 @@ pub(crate) fn remote_scoring_v1() -> bool {
 }
 
 thread_local! {
-    static CONNECTION: RefCell<Option<UnixStream>> = const { RefCell::new(None) };
+    /// This thread's connection to each server it has used.
+    static CONNECTIONS: RefCell<BTreeMap<String, UnixStream>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// One array of a request: name, dtype (numpy), element count, bytes.
-type ArrayV1 = (&'static str, &'static str, usize, Vec<u8>);
+pub(crate) type ArrayV1 = (&'static str, &'static str, usize, Vec<u8>);
 
-fn request(mut header: Value, arrays: Vec<ArrayV1>) -> Result<Value, String> {
-    let path = server_v1().ok_or("MTG_ENTITIES_SERVER is not set")?;
+fn request(header: Value, arrays: Vec<ArrayV1>) -> Result<Value, String> {
+    request_to(&server_v1().ok_or("MTG_ENTITIES_SERVER is not set")?, header, arrays)
+}
+
+/// One request to the server at `path`, on this thread's connection to it.
+pub(crate) fn request_to(path: &str, mut header: Value, arrays: Vec<ArrayV1>) -> Result<Value, String> {
     header["arrays"] = json!(arrays.iter().map(|(name, dtype, count, _)| json!([name, dtype, count])).collect::<Vec<_>>());
     let head = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    CONNECTION.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(UnixStream::connect(&path).map_err(|e| format!("entities server {path}: {e}"))?);
+    CONNECTIONS.with(|cell| {
+        let mut connections = cell.borrow_mut();
+        if !connections.contains_key(path) {
+            let stream = UnixStream::connect(path).map_err(|e| format!("GPU server {path}: {e}"))?;
+            connections.insert(path.to_string(), stream);
         }
-        let stream = slot.as_mut().unwrap();
+        let stream = connections.get_mut(path).unwrap();
         let exchange = |stream: &mut UnixStream| -> std::io::Result<Vec<u8>> {
             stream.write_all(&(head.len() as u32).to_le_bytes())?;
             stream.write_all(&head)?;
@@ -86,18 +92,18 @@ fn request(mut header: Value, arrays: Vec<ArrayV1>) -> Result<Value, String> {
             Ok(body)
         };
         let body = exchange(stream).map_err(|e| {
-            *slot = None;
-            format!("entities server {path}: {e}")
+            connections.remove(path);
+            format!("GPU server {path}: {e}")
         })?;
         let reply: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
         match reply.get("error") {
-            Some(error) => Err(format!("entities server: {error}")),
+            Some(error) => Err(format!("GPU server {path}: {error}")),
             None => Ok(reply),
         }
     })
 }
 
-fn le<T: Copy>(values: &[T], to: impl Fn(T) -> Vec<u8>) -> Vec<u8> {
+pub(crate) fn le<T: Copy>(values: &[T], to: impl Fn(T) -> Vec<u8>) -> Vec<u8> {
     values.iter().flat_map(|&x| to(x)).collect()
 }
 
@@ -149,8 +155,15 @@ fn packed_v1<P: AsRef<[ArrayV1]>>(parts: &[P]) -> Vec<ArrayV1> {
     packed
 }
 
-/// One graph waiting to be scored, and where its (logits, value) go.
+/// Packs the jobs' arrays (one decision each) as one request.
+pub(crate) type PackV1 = fn(&[&[ArrayV1]]) -> Vec<ArrayV1>;
+
+/// One decision waiting to be scored by `op` of the server at `server`,
+/// and where its (logits, value) go.
 struct ScoreJobV1 {
+    server: String,
+    op: &'static str,
+    pack: PackV1,
     state: String,
     arrays: Vec<ArrayV1>,
     candidates: usize,
@@ -173,7 +186,7 @@ fn jobs_v1() -> &'static Sender<ScoreJobV1> {
 }
 
 /// Takes the waiting jobs (holding the queue, so batchers take turns) and
-/// scores them, one request per state.
+/// scores them, one request per server, op and state.
 fn batcher_v1(queue: &Mutex<Receiver<ScoreJobV1>>, wait: Duration) {
     loop {
         let jobs = {
@@ -192,12 +205,12 @@ fn batcher_v1(queue: &Mutex<Receiver<ScoreJobV1>>, wait: Duration) {
             }
             jobs
         };
-        let mut by_state: BTreeMap<String, Vec<ScoreJobV1>> = BTreeMap::new();
+        let mut by_state: BTreeMap<(String, &'static str, String), Vec<ScoreJobV1>> = BTreeMap::new();
         for job in jobs {
-            by_state.entry(job.state.clone()).or_default().push(job);
+            by_state.entry((job.server.clone(), job.op, job.state.clone())).or_default().push(job);
         }
-        for (state, jobs) in by_state {
-            let scored = score_batch_v1(&state, &jobs);
+        for ((server, op, state), jobs) in by_state {
+            let scored = score_batch_v1(&server, op, &state, &jobs);
             for (job, result) in jobs.into_iter().zip(scored) {
                 // A collection thread that gave up is not an error here.
                 let _ = job.reply.send(result);
@@ -206,19 +219,19 @@ fn batcher_v1(queue: &Mutex<Receiver<ScoreJobV1>>, wait: Duration) {
     }
 }
 
-/// One `score_batch` request: each job's result, in order.
-fn score_batch_v1(state: &str, jobs: &[ScoreJobV1]) -> Vec<Result<(Vec<f32>, f32), String>> {
+/// One batched score request: each job's result, in order.
+fn score_batch_v1(server: &str, op: &str, state: &str, jobs: &[ScoreJobV1]) -> Vec<Result<(Vec<f32>, f32), String>> {
     let parts: Vec<&[ArrayV1]> = jobs.iter().map(|job| job.arrays.as_slice()).collect();
     let split = || -> Result<Vec<(Vec<f32>, f32)>, String> {
-        let reply = request(json!({"op": "score_batch", "state": state}), packed_v1(&parts))?;
+        let reply = request_to(server, json!({"op": op, "state": state}), (jobs[0].pack)(&parts))?;
         let floats = |key: &str| -> Option<Vec<f32>> {
             reply[key].as_array()?.iter().map(|x| x.as_f64().map(|v| v as f32)).collect()
         };
         let (Some(logits), Some(values)) = (floats("logits"), floats("values")) else {
-            return Err("entities server: malformed score_batch reply".into());
+            return Err(format!("GPU server {server}: malformed {op} reply"));
         };
         if values.len() != jobs.len() || logits.len() != jobs.iter().map(|job| job.candidates).sum::<usize>() {
-            return Err("entities server: score_batch reply has the wrong shape".into());
+            return Err(format!("GPU server {server}: {op} reply has the wrong shape"));
         }
         let mut rest = logits.as_slice();
         Ok(jobs
@@ -264,13 +277,32 @@ impl Drop for ActiveV1 {
     }
 }
 
+/// One decision's (logits, value) from `op` of the server at `server`
+/// under `state`, scored in a batch with the other collection threads'
+/// decisions for the same server, op and state (`pack` packs a batch).
+pub(crate) fn submit_v1(
+    server: &str,
+    op: &'static str,
+    pack: PackV1,
+    state: &str,
+    arrays: Vec<ArrayV1>,
+    candidates: usize,
+) -> Result<(Vec<f32>, f32), String> {
+    let (reply, answer) = mpsc::sync_channel(1);
+    let job = ScoreJobV1 { server: server.into(), op, pack, state: state.into(), arrays, candidates, reply };
+    jobs_v1().send(job).map_err(|_| "GPU batcher stopped".to_string())?;
+    answer.recv().map_err(|_| "GPU batcher dropped a score".to_string())?
+}
+
 /// The held state's (logits, value) of one graph, scored in a batch with
 /// the other collection threads' graphs.
 pub(crate) fn score_v1(state: &str, g: &EntityGraphV1) -> Result<(Vec<f32>, f32), String> {
-    let (reply, answer) = mpsc::sync_channel(1);
-    let job = ScoreJobV1 { state: state.into(), arrays: graph_arrays(g), candidates: g.candidates.len(), reply };
-    jobs_v1().send(job).map_err(|_| "entities batcher stopped".to_string())?;
-    answer.recv().map_err(|_| "entities batcher dropped a score".to_string())?
+    let server = server_v1().ok_or("MTG_ENTITIES_SERVER is not set")?;
+    submit_v1(&server, "score_batch", pack_graphs_v1, state, graph_arrays(g), g.candidates.len())
+}
+
+fn pack_graphs_v1(parts: &[&[ArrayV1]]) -> Vec<ArrayV1> {
+    packed_v1(parts)
 }
 
 /// One training row: a substep's graph and its loss inputs.

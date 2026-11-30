@@ -279,7 +279,7 @@ impl ExpandedUpdateBackendV1 {
         self.validate_v1()?;
         let mut expected = json!({
             "schema":"mtg-kernel-expanded-deck-update/v1",
-            "numerical_backend":"native-cpu-sequential"
+            "numerical_backend":numerical_backend_v1()
         });
         self.record_update_execution_v1(&mut expected);
         // Older prepared S updates used serial learner math. Their original
@@ -5009,6 +5009,16 @@ fn replay_learner_groups_v1<'a>(
     Ok(groups)
 }
 
+/// The update receipt's numerical backend: the CPU's, or the PyTorch GPU
+/// server's when `MTG_NET8_SERVER` trains net-8 (`net8_remote_v1`).
+fn numerical_backend_v1() -> &'static str {
+    #[cfg(unix)]
+    if crate::net8_remote_v1::server_v1().is_some() {
+        return "pytorch-gpu-server-net8";
+    }
+    "native-cpu-sequential"
+}
+
 /// The learner's groups of a trajectory read from its saved rows, without
 /// replaying any forward: the entities update's (`e_learner_v1`), which
 /// trusts the collected outputs instead of re-deriving them.
@@ -6002,10 +6012,12 @@ fn execute_command_v1(
             validate_max_prepared_tensor_mebibytes_v1(max_prepared_tensor_mebibytes)?;
             validate_max_trajectory_batch_mebibytes_v1(max_trajectory_batch_mebibytes)?;
             // As on the run config: one preparation worker keeps the default,
-            // except for the entities update, which reads its rows directly.
+            // except for the updates that read their rows directly (entities,
+            // and net-8 trained on the PyTorch server).
             ensure(
                 preparation_workers > 1
                     || source.e_learner.is_some()
+                    || numerical_backend_v1() != "native-cpu-sequential"
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
@@ -6083,10 +6095,12 @@ fn execute_command_v1(
             validate_max_prepared_tensor_mebibytes_v1(max_prepared_tensor_mebibytes)?;
             validate_max_trajectory_batch_mebibytes_v1(max_trajectory_batch_mebibytes)?;
             // As on the run config: one preparation worker keeps the default,
-            // except for the entities update, which reads its rows directly.
+            // except for the updates that read their rows directly (entities,
+            // and net-8 trained on the PyTorch server).
             ensure(
                 preparation_workers > 1
                     || source.e_learner.is_some()
+                    || numerical_backend_v1() != "native-cpu-sequential"
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
@@ -6499,6 +6513,17 @@ fn prepare_update_groups_v1<'a>(
     ),
     String,
 > {
+    // A collection scored on the PyTorch GPU server (`net8_remote_v1`) does
+    // not replay bit for bit on the CPU, and the server trains it: its
+    // groups are read from the saved rows, as the entities update does.
+    #[cfg(unix)]
+    if crate::net8_remote_v1::server_v1().is_some() {
+        let mut groups = Vec::new();
+        for (ordinal, episode) in episodes.iter().enumerate() {
+            groups.extend(saved_learner_groups_v1(ordinal, episode)?);
+        }
+        return Ok((groups, None, false));
+    }
     if let Some(workers) = preparation_workers {
         if defer_learner_rows {
             if let Ok(prepared) =
@@ -7601,6 +7626,18 @@ fn execute_update_inner_v1(
                     line_b_auxiliary = Some(auxiliary);
                     result
                 }
+                #[cfg(unix)]
+                (ExpandedUpdateBackendV1::Cpu, _) if crate::net8_remote_v1::server_v1().is_some() => {
+                    crate::net8_remote_v1::train_v1(
+                        &mut state,
+                        &groups,
+                        &gae.value_targets,
+                        &gae.advantages,
+                        value_coefficient,
+                        learning_rate,
+                        &output_directory,
+                    )?
+                }
                 (ExpandedUpdateBackendV1::Cpu, _) => {
                     match state.train_step_gae_card_projection_e1(
                         generation,
@@ -8070,7 +8107,7 @@ fn execute_update_inner_v1(
         }))),
         _ => None,
     };
-    let mut result = json!({"schema":"mtg-kernel-expanded-deck-update/v1", "complete":true, "source":source, "trajectories":trajectories, "checkpoint":checkpoint_pin, "before_state_sha256":before, "after_state_sha256":after, "adam_step":update.adam_step, "physical_decisions":groups.len(), "policy_substeps":update.selected_outputs.len(), "loss":update.loss, "policy_sum":update.policy_sum, "value_sum":update.value_sum, "checkpoint_readback":true, "numerical_backend":"native-cpu-sequential", "loss_identity":loss_selection.loss_identity_v1(), "claim":"engineering update only; no playing-strength or production-throughput claim"});
+    let mut result = json!({"schema":"mtg-kernel-expanded-deck-update/v1", "complete":true, "source":source, "trajectories":trajectories, "checkpoint":checkpoint_pin, "before_state_sha256":before, "after_state_sha256":after, "adam_step":update.adam_step, "physical_decisions":groups.len(), "policy_substeps":update.selected_outputs.len(), "loss":update.loss, "policy_sum":update.policy_sum, "value_sum":update.value_sum, "checkpoint_readback":true, "numerical_backend":numerical_backend_v1(), "loss_identity":loss_selection.loss_identity_v1(), "claim":"engineering update only; no playing-strength or production-throughput claim"});
     if let Some(section) = semantics.as_ref().map(CardSemanticsV1::section_v1) {
         result["card_semantics"] = json!({"binding": section.binding});
     }
