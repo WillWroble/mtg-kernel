@@ -26,6 +26,19 @@ Requests (``op``):
          + the rows' graphs packed with offsets: trains one Adam step, writes
          container_out, and returns {state, policy_term, value_term, loss}.
 Every request names the state it expects; a mismatch is an error.
+
+net-8 (``net8.py``; decisions packed as ``net8.packed`` gives them):
+  net8_load  {state} + ``values`` (the Rust-ordered f32 parameters, whose
+             hex SHA-256 is the state): holds that net for scoring.
+  net8_score_batch {state} + packed decisions: {logits, values}, in forwards
+             of at most --max-batch decisions.
+  net8_train {lr, value_coefficient, step, groups, rows, anchor, out} +
+             ``values``, ``first_moments``, ``second_moments`` and packed
+             decisions: one Adam step of the GAE loss from that state (not a
+             held one); writes the next parameters and moments to ``out``
+             (f32le, those three concatenated) and returns {policy_sum,
+             value_sum, loss, selected: per row [logit, log-probability,
+             value]}.
 """
 from __future__ import annotations
 
@@ -44,7 +57,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from model import LEAF, Config, EntitiesNet, gae_loss, plan
+from model import LEAF, Config, EntitiesNet, gae_loss, gae_terms, plan
+from net8 import Net8
+from net8 import batch as net8_batch
+from net8 import select as net8_select
 
 MAGIC = b"MTGENT1\0"
 CONFIG_FIELDS = ("d_model", "heads", "ffn", "passes", "global_layers", "head_hidden", "leaf_vocab",
@@ -192,11 +208,18 @@ class State:
                                              "exp_avg_sq": torch.from_numpy(v.copy()).to(device)}
 
 
-class Model:
-    """The held states, by container SHA-256: the last ``capacity`` used (a
-    learner and its opponents)."""
+class Net8Held:
+    """A net-8 held for scoring."""
 
-    def __init__(self, device: str, capacity: int = 4):
+    def __init__(self, values: np.ndarray, device: str):
+        self.net = Net8(torch.from_numpy(values.copy())).to(device).eval()
+
+
+class Model:
+    """The held states, by container (or net-8 parameter) SHA-256: the last
+    ``capacity`` used (learners and their opponents)."""
+
+    def __init__(self, device: str, capacity: int = 8):
         self.device, self.capacity, self.lock = device, capacity, threading.Lock()
         self.states: dict[str, State] = {}
 
@@ -326,6 +349,96 @@ def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dic
     return {"logits": logits, "values": values}
 
 
+def net8_load(model: Model, header: dict, arrays: dict) -> dict:
+    values = arrays["values"]
+    with model.lock:
+        if header["state"] not in model.states:
+            if hashlib.sha256(values.tobytes()).hexdigest() != header["state"]:
+                raise ValueError("net-8 parameters do not have the named state")
+            model.put(header["state"], Net8Held(values, model.device))
+    return {"state": header["state"]}
+
+
+def net8_score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dict:
+    """The held net-8's outputs on packed decisions, in order."""
+    count = len(arrays["objects"])
+    logits, values = [], []
+    for lo in range(0, count, max_batch):
+        hi = min(lo + max_batch, count)
+        STATS.batch(hi - lo)
+        with model.lock, torch.no_grad():
+            net = model.get(header["state"]).net
+            t0 = time.perf_counter()
+            b = net8_batch(net8_select(arrays, lo, hi), model.device)
+            t1 = time.perf_counter()
+            out = [x.cpu() for x in net.forward_batch(b)]
+            t2 = time.perf_counter()
+        logits += out[0].tolist()
+        values += out[1].tolist()
+        STATS.add("plan", t1 - t0)
+        STATS.add("forward", t2 - t1)
+        STATS.add("unpack", time.perf_counter() - t2)
+    return {"logits": logits, "values": values}
+
+
+NET8_TRAIN_DECISIONS = 4096  # decisions per training forward
+
+
+def net8_train(model: Model, header: dict, arrays: dict) -> dict:
+    """One Adam step of net-8's GAE loss (the Rust ``train_step_gae``):
+    loss = (sum_rows -advantage * log p(selected) + c * sum_first (V - T)^2)
+    / groups, the advantages already normalized; ``scorer.2.bias`` keeps its
+    anchor (no gradient, zero moments) and the padding card gets no gradient
+    (``padding_idx``). Adam: betas (0.9, 0.999), eps 1e-8."""
+    device, rows, groups = model.device, header["rows"], header["groups"]
+    net = Net8(torch.from_numpy(arrays["values"].copy())).to(device)
+    params = list(net.parameters())
+    opt = torch.optim.Adam(params, lr=header["lr"], betas=(0.9, 0.999), eps=1e-8)
+    if header["step"]:
+        offset = 0
+        for p in params:
+            n = p.numel()
+            moments = [torch.from_numpy(arrays[k][offset:offset + n].copy()).view_as(p).to(device)
+                       for k in ("first_moments", "second_moments")]
+            opt.state[p] = {"step": torch.tensor(float(header["step"])), "exp_avg": moments[0], "exp_avg_sq": moments[1]}
+            offset += n
+    count, coefficient = len(arrays["objects"]), header["value_coefficient"]
+    policy = value = 0.0
+    selected = []
+    opt.zero_grad(set_to_none=True)
+    for lo in range(0, count, NET8_TRAIN_DECISIONS):
+        hi = min(lo + NET8_TRAIN_DECISIONS, count)
+        t0 = time.perf_counter()
+        b = net8_batch(net8_select(arrays, lo, hi), device)
+        t1 = time.perf_counter()
+        logits, values = net.forward_batch(b)
+        p_term, v_term, chosen = gae_terms(logits, values, b.ranges, rows[lo:hi], groups)
+        (p_term + coefficient * v_term).backward()
+        policy, value = policy + p_term.item(), value + v_term.item()
+        selected.append(chosen.cpu())
+        STATS.add("train_plan", t1 - t0)
+        STATS.add("train_backward", time.perf_counter() - t1)
+    t0 = time.perf_counter()
+    bias = net.scorer[2].bias
+    bias.grad = torch.zeros_like(bias)
+    opt.step()
+    with torch.no_grad():
+        bias.fill_(header["anchor"])
+    state = [opt.state[p] for p in params]
+    opt.state[bias]["exp_avg"].zero_()
+    opt.state[bias]["exp_avg_sq"].zero_()
+    out = Path(header["out"])
+    partial = out.with_name(out.name + ".partial")
+    partial.write_bytes(b"".join(np.ascontiguousarray(x, "<f4").tobytes() for x in (
+        net.flat().cpu().numpy(),
+        torch.cat([s["exp_avg"].reshape(-1) for s in state]).cpu().numpy(),
+        torch.cat([s["exp_avg_sq"].reshape(-1) for s in state]).cpu().numpy())))
+    partial.replace(out)
+    STATS.add("train_step_write", time.perf_counter() - t0)
+    return {"policy_sum": policy * groups, "value_sum": value * groups, "loss": policy + coefficient * value,
+            "selected": torch.cat(selected).tolist()}
+
+
 def train(model: Model, header: dict, arrays: dict) -> dict:
     with model.lock:
         try:
@@ -408,6 +521,19 @@ def serve(path: str, device: str, max_batch: int, wait: float, stats: float | No
                         STATS.add("send", time.perf_counter() - got)
                     elif header["op"] == "score_batch":
                         answer = score_batch(model, header, arrays, max_batch)
+                        sent = time.perf_counter()
+                        send_json(self.request, answer)
+                        STATS.add("send", time.perf_counter() - sent)
+                    elif header["op"] in ("net8_load", "net8_score_batch", "net8_train"):
+                        start = time.perf_counter()
+                        if header["op"] == "net8_load":
+                            answer = net8_load(model, header, arrays)
+                        elif header["op"] == "net8_score_batch":
+                            answer = net8_score_batch(model, header, arrays, max_batch)
+                        else:
+                            with model.lock:
+                                answer = net8_train(model, header, arrays)
+                            STATS.add("train", time.perf_counter() - start)
                         sent = time.perf_counter()
                         send_json(self.request, answer)
                         STATS.add("send", time.perf_counter() - sent)

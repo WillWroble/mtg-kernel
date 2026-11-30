@@ -237,17 +237,28 @@ def gae_loss(net: EntitiesNet, p: Plan, groups: list[dict], batch: int) -> tuple
     update's ``batch`` group count, so parts add up; the loss is
     ``policy + value_coefficient * value``."""
     logits, values = net(p)
-    # One segment log-softmax over every graph's candidates (a loop per graph
-    # costs a kernel launch per graph).
+    policy, value, _ = gae_terms(logits, values, p.ranges, groups, batch)
+    return policy, value
+
+
+def gae_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: list[dict],
+              batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The GAE loss terms (see ``gae_loss``) of one forward's outputs: each
+    row's logits ``logits[lo:hi]`` and ``values[k]``. Also returns each row's
+    (selected logit, its log-probability, value), detached."""
+    # One segment log-softmax over every row's candidates (a loop per row
+    # costs a kernel launch per row).
     device = logits.device
-    sizes = torch.tensor([hi - lo for lo, hi in p.ranges], device=device)
-    seg = torch.repeat_interleave(torch.arange(len(p.ranges), device=device), sizes)
-    m = logits.new_full((len(p.ranges),), float("-inf")).scatter_reduce(0, seg, logits, "amax")
-    lse = m + logits.new_zeros(len(p.ranges)).index_add(0, seg, (logits - m[seg]).exp()).log()
-    chosen = torch.tensor([lo + g["selected"] for (lo, _), g in zip(p.ranges, groups)], device=device)
+    sizes = torch.tensor([hi - lo for lo, hi in ranges], device=device)
+    seg = torch.repeat_interleave(torch.arange(len(ranges), device=device), sizes)
+    m = logits.new_full((len(ranges),), float("-inf")).scatter_reduce(0, seg, logits, "amax")
+    lse = m + logits.new_zeros(len(ranges)).index_add(0, seg, (logits - m[seg]).exp()).log()
+    chosen = torch.tensor([lo + g["selected"] for (lo, _), g in zip(ranges, groups)], device=device)
+    log_probability = logits[chosen] - lse
     advantage = torch.tensor([g["advantage"] for g in groups], device=device, dtype=logits.dtype)
-    policy = -(advantage * (logits[chosen] - lse)).sum()
+    policy = -(advantage * log_probability).sum()
     first = torch.tensor([g["first"] for g in groups], device=device)
     target = torch.tensor([g["value_target"] for g in groups], device=device, dtype=values.dtype)
     value = ((values - target) ** 2 * first).sum()
-    return policy / batch, value / batch
+    selected = torch.stack([logits[chosen], log_probability, values], 1).detach()
+    return policy / batch, value / batch, selected
