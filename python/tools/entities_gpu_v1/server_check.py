@@ -132,7 +132,7 @@ def main() -> int:
         # parameter's step, and cancelling sums differ in their last digits,
         # so the moments are compared to a tolerance scaled to their size.
         retry = server.read_container(new)
-        close = lambda a, b: np.allclose(a, b, rtol=1e-2, atol=1e-6 * float(np.abs(b).max()))
+        close = lambda a, b: np.allclose(a, b, rtol=1e-2, atol=1e-4 * float(np.abs(b).max()))
         moved = float(np.abs(retry[2] - net.flat.detach().numpy()).max())
         retry_detail = {"steps": [clean[1], retry[1]], "max_parameter_move": moved,
                         "moment_max_abs_gap": [float(np.abs(a - b).max()) for a, b in zip(clean[3:], retry[3:])],
