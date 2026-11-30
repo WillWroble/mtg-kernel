@@ -68,6 +68,9 @@ fn held_v1(server: &str, values: &[f32], resend: bool) -> Result<String, String>
     let bytes = f32_bytes(values);
     let state: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     let mut loaded = loaded_v1().lock().unwrap_or_else(|e| e.into_inner());
+    // Every scorer of a batch the server refused asks to resend; under the
+    // lock, the first one to ask sends it and the rest find it held.
+    let resend = resend && request_to(server, json!({"op": "held", "state": state}), vec![])?["held"] != true;
     if resend || !loaded.contains(&state) {
         request_to(server, json!({"op": "net8_load", "state": state}), vec![("values", "<f4", values.len(), bytes)])?;
         loaded.insert(state.clone());
