@@ -6,8 +6,8 @@
 #
 # Within MAX_HOURS: installs Rust if missing, checks out COMMIT, builds, and
 # runs each STAGE in order (a failed stage does not stop the later ones):
-#   unit   the native driver's trajectory-bound test (a wide entities update
-#          raises the bound);
+#   unit   library tests: those UNIT_TESTS names (default: the native
+#          driver's trajectory-bound test);
 #   bench  plays a two-game entities smoke for real graphs, dumps them as a
 #          parity fixture, checks GPU parity, and benchmarks scoring by batch
 #          size (python/tools/entities_gpu_v1/bench.py);
@@ -45,7 +45,7 @@ left() { echo "$(( deadline - $(date +%s) ))"; }
 
 unit() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-        cargo test --release --locked -p mtg-kernel --lib max_trajectory_batch_mebibytes_preserves_wire_and_validates
+        cargo test --release --locked -p mtg-kernel --lib -- ${UNIT_TESTS:-max_trajectory_batch_mebibytes_preserves_wire_and_validates}
 }
 
 bench() {
