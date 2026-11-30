@@ -31,7 +31,8 @@ CLI:
   eval --sources SOURCES.json --blocks N --root DIR --workers W --binary PATH
       The entities arm's block-N checkpoint against the net-8 arm's on the
       baseline's panel (``panel_cases``: every ordered deck pair, 12 dev
-      seeds, both seats; 1,944 games), collected by
+      seeds, both seats; 1,944 games; with --opponent-blocks K, net-8's
+      block K instead, in ROOT/eval-eN-nK), collected by
       ``expanded_deck_training_v1`` (PATH). Writes the entities win rate
       overall and per deck with 95% intervals to --out, atomically, only for
       the complete panel; a draw counts half.
@@ -233,8 +234,11 @@ def same_pair(out: Path, learner: dict, opponent: dict) -> bool:
 def evaluate(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
     learner = arm_source(sources, "entities", args.root, args.blocks)
-    opponent = arm_source(sources, "net8", args.root, args.blocks)
-    root = args.root.resolve() / f"eval-block-{args.blocks:02d}"
+    against = args.opponent_blocks or args.blocks
+    opponent = arm_source(sources, "net8", args.root, against)
+    # A pinned net-8 block gets its own directory, never a milestone's.
+    name = f"eval-block-{args.blocks:02d}" if against == args.blocks else f"eval-e{args.blocks:02d}-n{against:02d}"
+    root = args.root.resolve() / name
     root.mkdir(parents=True, exist_ok=True)
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
     scores, by_deck = [], {}
@@ -281,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--workers", type=int, required=True)
     eval_parser.add_argument("--binary", type=Path, required=True)
     eval_parser.add_argument("--out", type=Path, required=True)
+    eval_parser.add_argument("--opponent-blocks", type=int,
+                             help="net-8's block to play (default: the entities block)")
     args = parser.parse_args(argv)
     (run if args.op == "run" else evaluate)(args)
     return 0
