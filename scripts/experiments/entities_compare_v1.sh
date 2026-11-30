@@ -144,7 +144,8 @@ workflow() {
         fi
         for name in "${names[@]}"; do
             rm -f "$ROOT/$name.sock"
-            python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/$name.sock" > "$ROOT/$name-server.log" 2>&1 &
+            python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/$name.sock" --stats 300 \
+                > "$ROOT/$name-server.log" 2>&1 &
             servers="$servers $!"
         done
         # shellcheck disable=SC2064 # the PIDs are fixed now
