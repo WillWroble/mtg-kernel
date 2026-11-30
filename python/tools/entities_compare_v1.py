@@ -20,10 +20,11 @@ CLI:
   run --sources SOURCES.json --arm net8|entities --blocks N --root DIR
       --workers W --binary PATH [--max-new-iterations K] [--merge M]
       [--learning-rate LR] [--preparation-workers P]
-      [--max-batch-mebibytes MIB] [--driver-arg ARG]...
+      [--max-batch-mebibytes MIB] [--max-prepared-mebibytes MIB] [--driver-arg ARG]...
   (``--merge`` makes every M consecutive updates of a block one update of
   10*M games; ``--learning-rate`` replaces the baseline's; the preparation
-  workers and trajectory bound go to the native config as given;
+  workers, trajectory bound and prepared tensor bound go to the native
+  config as given;
   ``--driver-arg`` is passed to the native driver, e.g. its GPU flags.)
   (``--max-new-iterations`` is passed to the native driver and stops after
   the first unfinished block: a bounded check of the configs.)
@@ -62,7 +63,7 @@ def merge_iterations(config: dict, merge: int) -> None:
 
 def block_config(source: dict, fixed: dict, block: int, decks_path: Path, workers: int, native: Path,
                  merge: int = 1, learning_rate: float | None = None, preparation_workers: int = 1,
-                 max_batch_mebibytes: int | None = None) -> dict:
+                 max_batch_mebibytes: int | None = None, max_prepared_mebibytes: int | None = None) -> dict:
     config = ndb.block_config({
         "run": RUN, "block": block, "runtime_decks": str(decks_path), "initial_source": source,
         "fixed_opponent": fixed, "update_backend": {"kind": "cpu"}, "collection_workers": workers,
@@ -72,6 +73,8 @@ def block_config(source: dict, fixed: dict, block: int, decks_path: Path, worker
         config["learning_rate"] = learning_rate
     if max_batch_mebibytes is not None:
         config["max_trajectory_batch_mebibytes"] = max_batch_mebibytes
+    if max_prepared_mebibytes is not None:
+        config["max_prepared_tensor_mebibytes"] = max_prepared_mebibytes
     config["opponents"][0]["id"] = FIXED_ID
     for iteration in config["iterations"]:
         for episode in iteration["episodes"]:
@@ -152,18 +155,21 @@ def run(args: argparse.Namespace) -> None:
         if not (native / "completion.json").exists():
             path = root / f"block-{block:02d}.config.json"
             # An unfinished block this run cannot resume restarts from its
-            # starting checkpoint with a fresh config: one with other
-            # preparation or collection workers, or one the driver refuses to
-            # resume (started by a build of another commit or tree).
+            # starting checkpoint with a fresh config: one with other workers
+            # or bounds, or one the driver refuses to resume (started by a
+            # build of another commit or tree).
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-            if old is not None and (old.get("preparation_workers", 1) != args.preparation_workers
-                                    or old.get("collection_workers", 1) != args.workers):
+            knobs = (("preparation_workers", 1, args.preparation_workers), ("collection_workers", 1, args.workers),
+                     ("max_trajectory_batch_mebibytes", None, args.max_batch_mebibytes),
+                     ("max_prepared_tensor_mebibytes", None, args.max_prepared_mebibytes))
+            if old is not None and any(old.get(key, default) != value for key, default, value in knobs):
                 restart(args.arm, block, path, native, "incompatible config")
             limit = [] if args.max_new_iterations is None else ["--max-new-iterations", str(args.max_new_iterations)]
             for attempt in range(2):
                 if not path.exists():
                     config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
-                                          args.learning_rate, args.preparation_workers, args.max_batch_mebibytes)
+                                          args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
+                                          args.max_prepared_mebibytes)
                     path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
                 print(json.dumps({"arm": args.arm, "block": block, "config": str(path)}), flush=True)
                 if resumed([str(args.binary), str(path), *args.driver_arg, *limit]):
@@ -268,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--learning-rate", type=float)
     run_parser.add_argument("--preparation-workers", type=int, default=1)
     run_parser.add_argument("--max-batch-mebibytes", type=int)
+    run_parser.add_argument("--max-prepared-mebibytes", type=int)
     run_parser.add_argument("--driver-arg", action="append", default=[])
     eval_parser = sub.add_parser("eval")
     eval_parser.add_argument("--sources", type=Path, required=True)

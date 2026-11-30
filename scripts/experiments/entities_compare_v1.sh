@@ -101,6 +101,7 @@ workflow() {
         # MB per game); net-8 raises it on prepared updates, the entities
         # update on its own.
         ARM_ARGS[net8]="--merge $merge --learning-rate $lr --preparation-workers 8 --max-batch-mebibytes 4096 \
+--max-prepared-mebibytes 4096 \
 --driver-arg=--gpu-exact-inference --driver-arg=0 --driver-arg=--gpu-exact-learner --driver-arg=0"
         ARM_ARGS[entities]="--merge $merge --learning-rate $lr --max-batch-mebibytes $(( 8 * 10 * merge < 4096 ? 8 * 10 * merge : 4096 ))"
     elif [ "$ARMS" = "net8 entities" ]; then
