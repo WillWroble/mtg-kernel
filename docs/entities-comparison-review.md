@@ -167,3 +167,15 @@ Check: the pod script with a fixed clock (a `date` stub at 1,000,000 s) and stub
 
 `wide_v1.py --arm net8` is rejected by the argument parser. Merge 16 for entities writes one preparation worker and a 1,280 MiB bound, which the native validator admits for entities sources (`e6e1c371b0`). Its unit test runs on the GPU pod (`entities_gpu_v1_pod.sh` stage `unit`). Result: as expected.
 
+
+## Follow-up review through `169ac598a5`
+
+Confirmed in source that fractional hours are converted to seconds, the launcher reports failure if any stage fails, and the wide CLI selects the entities arm. The native driver now passes a raised serial entities bound through the prepared command and the learner accepts its single worker. The following deadline case remains open.
+
+### Open · High · The checked lease can expire between the check and launch
+
+The script reads the clock twice. With a stub clock showing one second left at the guard and zero at the timeout invocation, a stub workload printed `child-started` and the launcher exited 0. GNU timeout interprets that second reading as unlimited, including when a kill grace is supplied. Capture the remaining seconds immediately before launch, check that value, and pass the same value to timeout. Exercise a clock tick between validation and launch. [Guard](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L43-L46) · [Launch](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L123-L127)
+
+### Open · Medium · A failed wide stage leaves its GPU server running during later stages
+
+The stage subshell exits on a failed timed run before reaching its final kill. The parent now continues to the next stage. For a requested sequence such as `wide bench`, the orphaned server can retain GPU memory during the benchmark and distort the result or cause an out-of-memory failure. Install an exit trap in the wide stage immediately after spawning the server, terminate and reap the PID, and preserve the stage status. Test a failing wide run followed by a stage that checks the PID is gone. [Server lifetime](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L86-L92) · [Stage loop](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L109-L120)
