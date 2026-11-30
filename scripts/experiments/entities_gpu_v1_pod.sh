@@ -34,18 +34,13 @@ echo "== $(date -u) start: commit $COMMIT, $MAX_HOURS h, stages $STAGES"
 stop_pod() {
     [ -z "${RUNPOD_POD_ID:-}" ] || timeout 60 runpodctl stop pod "$RUNPOD_POD_ID"
 }
-trap 'echo "== $(date -u) exit $?"; stop_pod' EXIT
-# Seconds from fractional hours, rounded down; a lease with no whole second
-# left is refused before anything starts.
+trap 'code=$?; echo "== $(date -u) exit $code"; stop_pod; exit "$code"' EXIT
+# Seconds from fractional hours, rounded down.
 deadline=$(awk -v h="$MAX_HOURS" -v now="$(date +%s)" 'BEGIN { if (!(h + 0 > 0)) exit 1; printf "%d", now + h * 3600 }') || {
     echo "MAX_HOURS must be positive, not $MAX_HOURS"
     exit 2
 }
 left() { echo "$(( deadline - $(date +%s) ))"; }
-if [ "$(left)" -le 0 ]; then
-    echo "no time left in a $MAX_HOURS h lease"
-    exit 2
-fi
 
 unit() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -88,6 +83,11 @@ wide() {
     python3 python/tools/entities_gpu_v1/server.py --socket "$OUT/wide/entities.sock" --max-batch 1024 --stats 10 \
         > "$OUT/wide/server.log" 2>&1 &
     local server=$! _
+    # However the stage ends, its server goes with it (the stage runs in a
+    # subshell, so this trap is the stage's own; the status is kept). The
+    # PID is fixed now: the trap runs after this function's locals are gone.
+    # shellcheck disable=SC2064
+    trap "kill $server 2> /dev/null || true; wait $server 2> /dev/null || true" EXIT
     for _ in $(seq 120); do [ -S "$OUT/wide/entities.sock" ] && break; sleep 1; done
     wide_run cpu-10 1 10 16
     wide_run gpu-160 16 160 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
@@ -98,7 +98,6 @@ wide() {
      py-spy record --nonblocking -d 60 -r 50 -f raw -o "$OUT/wide/py-spy-gil.txt" --pid "$server" --gil) \
         > "$OUT/wide/py-spy.log" 2>&1 &
     wide_run gpu-320 32 320 1 MTG_ENTITIES_SERVER="$OUT/wide/entities.sock" MTG_ENTITIES_REMOTE_SCORE=1
-    kill "$server" || true
 }
 
 work() {
@@ -129,8 +128,16 @@ work() {
     echo "== $(date -u) done${failed:+; failed:$failed}"
     [ -z "$failed" ]
 }
+# One reading of the clock: the budget checked is the budget given to
+# timeout (which reads 0 as no limit). A lease with no whole second left is
+# refused before anything starts.
+budget=$(left)
+if [ "$budget" -le 0 ]; then
+    echo "no time left in a $MAX_HOURS h lease"
+    exit 2
+fi
 status=0
-timeout --kill-after=60 "$(left)" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?
+timeout --kill-after=60 "$budget" bash -c "set -euo pipefail; OUT=$OUT REPO=$REPO COMMIT=$COMMIT STAGES='$STAGES'; $(declare -f unit bench wide_run wide work); work" || status=$?
 [ "$status" = 0 ] || echo "== $(date -u) failed with status $status; up for reading until the deadline"
 [ "$(left)" -le 0 ] || sleep "$(left)"
 exit "$status"
