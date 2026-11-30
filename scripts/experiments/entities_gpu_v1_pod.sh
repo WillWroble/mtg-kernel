@@ -72,8 +72,21 @@ wide_run() {
         tail -n 20 "$OUT/wide/$name.log"
         return 1
     }
-    python3 -c "import json,sys; s=int(sys.argv[2]) / 1e9; g=int(sys.argv[3]); print(json.dumps({'run': sys.argv[1], 'games': g, 'cpus': int(sys.argv[4]), 'seconds': round(s, 1), 'seconds_per_game': round(s / g, 3)}))" \
-        "$name" "$(( $(date +%s%N) - start ))" "$(( merge * updates * 10 ))" "$(nproc)" | tee -a "$OUT/wide.jsonl"
+    # Wall time per game, and the updates' own split (summed over updates).
+    python3 - "$name" "$(( $(date +%s%N) - start ))" "$(( merge * updates * 10 ))" "$(nproc)" "$OUT/wide/$name" <<'PY' | tee -a "$OUT/wide.jsonl"
+import json, sys
+from pathlib import Path
+name, ns, games, cpus, root = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5])
+keys = ("input_read_seconds", "behavior_replay_seconds", "learner_update_seconds", "checkpoint_io_seconds")
+split = dict.fromkeys(keys, 0.0)
+for path in root.glob("iterations/*/attempt-*/update/update.json"):
+    update = json.loads(path.read_text())
+    for key in keys:
+        split[key] += update.get(key, 0.0)
+s = ns / 1e9
+print(json.dumps({"run": name, "games": games, "cpus": cpus, "seconds": round(s, 1),
+                  "seconds_per_game": round(s / games, 3), "update": {k: round(v, 1) for k, v in split.items()}}))
+PY
 }
 
 wide() {

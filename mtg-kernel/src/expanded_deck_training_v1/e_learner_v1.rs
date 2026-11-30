@@ -459,10 +459,25 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     let returns: Vec<i8> = tensor_groups.iter().map(|g| g.0).collect();
     let ordinals: Vec<usize> = tensor_groups.iter().map(|g| g.1).collect();
     let gae = compute_gae_targets_of_values_v1(&values, &returns, &ordinals, gamma, lambda)?;
-    let graphs = tensor_groups
-        .iter()
-        .map(|(_, _, rows)| rows.iter().map(|(_, t)| graph_of_tensor_v1(t)).collect::<Result<Vec<_>, _>>())
-        .collect::<Result<Vec<_>, String>>()?;
+    // Every group's graphs, on every core (a wide update has tens of
+    // thousands of rows), in group order.
+    let chunk = tensor_groups.len().div_ceil(workers.max(1)).max(1);
+    let graphs: Vec<Vec<crate::entities_net_v1::EntityGraphV1>> = std::thread::scope(|scope| {
+        let parts: Vec<_> = tensor_groups
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(_, _, rows)| rows.iter().map(|(_, t)| graph_of_tensor_v1(t)).collect::<Result<Vec<_>, _>>())
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .collect();
+        parts.into_iter().map(|part| part.join().map_err(|_| "entities graph worker panicked".to_string())?).collect::<Result<Vec<_>, String>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
     let groups: Vec<GroupV1<'_>> = tensor_groups
         .iter()
         .zip(&graphs)

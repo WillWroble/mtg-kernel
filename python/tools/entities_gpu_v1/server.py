@@ -51,7 +51,7 @@ CONFIG_FIELDS = ("d_model", "heads", "ffn", "passes", "global_layers", "head_hid
                  "edge_vocab", "decision_row")
 GRAPH_ARRAYS = (("node_type", "u1"), ("leaf_row", "<u4"), ("leaf_value", "<f4"), ("edges", "<u4"),
                 ("candidates", "<u4"))
-TRAIN_BATCH = 64  # graphs per training forward
+TRAIN_BATCH = 256  # graphs per training forward
 
 
 def read_container(raw: bytes):

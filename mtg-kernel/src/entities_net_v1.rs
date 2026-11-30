@@ -813,10 +813,13 @@ impl EntitiesNetV1 {
     }
 
     /// Scores one decision (inference: no dropout): on the GPU server when
-    /// it holds these parameters, else here.
+    /// it holds these parameters and enough scores are in progress to batch
+    /// (`entities_remote_v1::ActiveV1`), else here.
     pub fn score(&self, graph: &EntityGraphV1) -> Result<OutputV1, String> {
         #[cfg(unix)]
-        if let Some(state) = &self.remote_state {
+        let active = crate::entities_remote_v1::ActiveV1::enter();
+        #[cfg(unix)]
+        if let Some(state) = self.remote_state.as_ref().filter(|_| active.busy()) {
             let (logits, value) = crate::entities_remote_v1::score_v1(state, graph)?;
             return Ok(OutputV1 { logits, value });
         }

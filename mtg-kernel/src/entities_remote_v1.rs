@@ -19,6 +19,12 @@
 //! so the server's Python threads do not contend per decision). A batcher
 //! takes what is waiting, and what arrives within `MTG_ENTITIES_BATCH_WAIT_US`
 //! (default 200) microseconds, up to [`MAX_BATCH_V1`] graphs.
+//!
+//! A small batch costs the GPU about as much as a large one (kernel
+//! launches), more than the cached CPU forward: so a score goes to the
+//! server only while at least `MTG_ENTITIES_REMOTE_MIN` (default 16) scores
+//! are in progress at once ([`ActiveV1`]), and is computed here otherwise
+//! (the tail of a collection, when few games are left).
 
 use crate::entities_net_v1::EntityGraphV1;
 use serde_json::{json, Value};
@@ -26,6 +32,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -224,6 +231,34 @@ fn score_batch_v1(state: &str, jobs: &[ScoreJobV1]) -> Vec<Result<(Vec<f32>, f32
     match split() {
         Ok(scored) => scored.into_iter().map(Ok).collect(),
         Err(error) => jobs.iter().map(|_| Err(error.clone())).collect(),
+    }
+}
+
+/// One score in progress, counted while it lives (see the module notes).
+pub(crate) struct ActiveV1 {
+    busy: bool,
+}
+
+static ACTIVE_V1: AtomicUsize = AtomicUsize::new(0);
+
+impl ActiveV1 {
+    pub(crate) fn enter() -> Self {
+        static MIN: OnceLock<usize> = OnceLock::new();
+        let min = *MIN.get_or_init(|| {
+            std::env::var("MTG_ENTITIES_REMOTE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        });
+        Self { busy: ACTIVE_V1.fetch_add(1, Ordering::Relaxed) + 1 >= min }
+    }
+
+    /// Whether enough scores are in progress for the server to pay off.
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+}
+
+impl Drop for ActiveV1 {
+    fn drop(&mut self) {
+        ACTIVE_V1.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
