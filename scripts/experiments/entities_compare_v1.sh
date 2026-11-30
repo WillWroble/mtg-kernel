@@ -19,6 +19,14 @@
 # ENTITIES_GPU=1 trains the entities net on the GPU server
 # (python/tools/entities_gpu_v1/server.py, log in ROOT/server.log), started
 # here under the same deadline.
+#
+# GPU=1 is the GPU version of the run: both arms play and train on the GPU
+# with MERGE (default 16) of the schedule's updates as one update of
+# 10*MERGE games, at learning rate LR (default 4e-4), one collection thread
+# per game. The entities net plays and trains on the GPU server (as with
+# ENTITIES_GPU=1, scoring there too); net-8 uses the exact CUDA net-8
+# (gpu_exact_v1: --gpu-exact-inference and --gpu-exact-learner, built with
+# the gpu-exact-v1 feature) with prepared updates.
 set -euo pipefail
 
 # shellcheck source=runpod_stop_v1.sh
@@ -58,7 +66,9 @@ run_arms() {
     local arms=($ARMS) pids=() i status failed=0
     for i in "${!arms[@]}"; do
         echo "== $(date -u) $*" >> "$ROOT/${arms[$i]}.log"
-        "$@" --arm "${arms[$i]}" --workers "${ARM_WORKERS[${arms[$i]}]}" >> "$ROOT/${arms[$i]}.log" 2>&1 &
+        # shellcheck disable=SC2086 # ARM_ARGS holds words
+        "$@" --arm "${arms[$i]}" --workers "${ARM_WORKERS[${arms[$i]}]}" ${ARM_ARGS[${arms[$i]}]:-} \
+            >> "$ROOT/${arms[$i]}.log" 2>&1 &
         pids+=("$!")
     done
     for i in "${!arms[@]}"; do
@@ -78,8 +88,22 @@ workflow() {
     local blocks=$2 repo
     repo=$(cd "$(dirname "$0")/../.." && pwd)
     ARMS=${ARMS:-net8 entities}
-    declare -gA ARM_WORKERS
-    if [ "$ARMS" = "net8 entities" ]; then
+    declare -gA ARM_WORKERS ARM_ARGS
+    local features=()
+    if [ "${GPU:-0}" = 1 ]; then
+        local merge=${MERGE:-16} lr=${LR:-4e-4} arm
+        ENTITIES_GPU=1
+        features=(--features gpu-exact-v1)
+        for arm in $ARMS; do
+            ARM_WORKERS[$arm]=$(( 10 * merge ))
+        done
+        # A wide update's trajectories exceed the default 512 MiB bound (a few
+        # MB per game); net-8 raises it on prepared updates, the entities
+        # update on its own.
+        ARM_ARGS[net8]="--merge $merge --learning-rate $lr --preparation-workers 8 --max-batch-mebibytes 4096 \
+--driver-arg=--gpu-exact-inference --driver-arg=0 --driver-arg=--gpu-exact-learner --driver-arg=0"
+        ARM_ARGS[entities]="--merge $merge --learning-rate $lr --max-batch-mebibytes $(( 8 * 10 * merge < 4096 ? 8 * 10 * merge : 4096 ))"
+    elif [ "$ARMS" = "net8 entities" ]; then
         ARM_WORKERS[net8]=$(( $(nproc) / 5 > 2 ? $(nproc) / 5 : 2 ))
         ARM_WORKERS[entities]=$(( $(nproc) > ARM_WORKERS[net8] + 1 ? $(nproc) - ARM_WORKERS[net8] : 1 ))
     elif [ "$ARMS" = net8 ] || [ "$ARMS" = entities ]; then
@@ -97,7 +121,7 @@ workflow() {
     # His release profile (one codegen unit, LTO) needs more memory than small
     # pods have; these settings change build cost, not results.
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-        cargo build --release --locked -p mtg-kernel \
+        cargo build --release --locked -p mtg-kernel "${features[@]}" \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
     if [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
@@ -125,6 +149,7 @@ workflow() {
             return 1
         fi
         export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
+        [ "${GPU:-0}" = 1 ] && export MTG_ENTITIES_REMOTE_SCORE=1
     fi
     local every=${EVAL_EVERY:-$blocks} mark
     if (( every < 1 || blocks % every )); then

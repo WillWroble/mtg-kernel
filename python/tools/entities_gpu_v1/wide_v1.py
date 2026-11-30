@@ -28,14 +28,11 @@ MAX_BATCH_MEBIBYTES = 4096  # the native driver's ceiling
 def wide_config(source: dict, fixed: dict, block: int, merge: int, workers: int, native: Path,
                 updates: int | None = None) -> dict:
     decks = Path(compare.__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-    config = compare.block_config(source, fixed, block, decks, workers, native)
-    narrow = config["iterations"]
-    config["iterations"] = [{"episodes": [e for it in narrow[k:k + merge] for e in it["episodes"]]}
-                            for k in range(0, len(narrow), merge)][:updates]
-    if merge > 1:
-        # An entities game's trajectory is a few MB; the default bound
-        # (512 MiB) holds about 100 games.
-        config["max_trajectory_batch_mebibytes"] = min(MAX_BATCH_MEBIBYTES, max(512, 8 * 10 * merge))
+    # An entities game's trajectory is a few MB; the default bound (512 MiB)
+    # holds about 100 games.
+    bound = min(MAX_BATCH_MEBIBYTES, max(512, 8 * 10 * merge)) if merge > 1 else None
+    config = compare.block_config(source, fixed, block, decks, workers, native, merge, max_batch_mebibytes=bound)
+    config["iterations"] = config["iterations"][:updates]
     return config
 
 
