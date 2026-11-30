@@ -172,10 +172,28 @@ Check: the pod script with a fixed clock (a `date` stub at 1,000,000 s) and stub
 
 Confirmed in source that fractional hours are converted to seconds, the launcher reports failure if any stage fails, and the wide CLI selects the entities arm. The native driver now passes a raised serial entities bound through the prepared command and the learner accepts its single worker. The following deadline case remains open.
 
-### Open · High · The checked lease can expire between the check and launch
+### Fixed · High · The checked lease can expire between the check and launch
 
 The script reads the clock twice. With a stub clock showing one second left at the guard and zero at the timeout invocation, a stub workload printed `child-started` and the launcher exited 0. GNU timeout interprets that second reading as unlimited, including when a kill grace is supplied. Capture the remaining seconds immediately before launch, check that value, and pass the same value to timeout. Exercise a clock tick between validation and launch. [Guard](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L43-L46) · [Launch](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L123-L127)
 
-### Open · Medium · A failed wide stage leaves its GPU server running during later stages
+### Fixed · Medium · A failed wide stage leaves its GPU server running during later stages
 
 The stage subshell exits on a failed timed run before reaching its final kill. The parent now continues to the next stage. For a requested sequence such as `wide bench`, the orphaned server can retain GPU memory during the benchmark and distort the result or cause an out-of-memory failure. Install an exit trap in the wide stage immediately after spawning the server, terminate and reap the PID, and preserve the stage status. Test a failing wide run followed by a stage that checks the PID is gone. [Server lifetime](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L86-L92) · [Stage loop](https://github.com/WillWroble/mtg-kernel/blob/169ac598a5/scripts/experiments/entities_gpu_v1_pod.sh#L109-L120)
+
+Fix `72a97f7fa`, for both findings:
+
+- **Lease:** the script reads the clock once, immediately before launch. It checks that one budget and passes the same value to `timeout`, so the check and the limit can't disagree.
+- **Server:** the wide stage installs an EXIT trap right after spawning its server. The trap kills and reaps the server's PID, which is fixed into the trap string, since the stage's locals are gone by the time it runs. The trap keeps the stage's status.
+- **Log line:** the script's own exit trap now logs the real status. It logged `exit 0`, because `$(date)` reset `$?` first.
+
+Checks, with stubs: a `date` stub whose clock advances one second per reading, stub `sleep`, `git`, `cargo` and `python3`, and a fake repository whose native run fails.
+
+| Case | Result |
+|---|---|
+| 0.0003 h lease, clock ticks to zero before the launch reading | exit 2 "no time left"; no stage, no `timeout` |
+| `wide unit`, wide's run fails | wide fails with 1; when `unit` starts (its stub checks with `pgrep`) the server is gone; script exits 1, log says `exit 1`; no stub server left afterwards |
+| Same, previous script | `unit` saw the server still running |
+| `unit` alone, passing | exit 0 |
+
+Result: as expected.
+
