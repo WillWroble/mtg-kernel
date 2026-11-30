@@ -51,7 +51,26 @@ CONFIG_FIELDS = ("d_model", "heads", "ffn", "passes", "global_layers", "head_hid
                  "edge_vocab", "decision_row")
 GRAPH_ARRAYS = (("node_type", "u1"), ("leaf_row", "<u4"), ("leaf_value", "<f4"), ("edges", "<u4"),
                 ("candidates", "<u4"))
-TRAIN_BATCH = 256  # graphs per training forward
+# A training forward takes graphs until either budget would be exceeded (a
+# graph alone always fits): memory grows with nodes and with each graph's
+# all-pairs global attention, (1 + internal nodes) squared.
+TRAIN_NODES = 60_000
+TRAIN_PAIRS = 1_000_000
+
+
+def train_chunks(graphs: list[dict]) -> list[tuple[int, int]]:
+    """Consecutive [lo, hi) ranges of ``graphs`` within the training budgets."""
+    chunks, lo, nodes, pairs = [], 0, 0, 0
+    for k, g in enumerate(graphs):
+        n = len(g["node_type"])
+        w = 1 + int(np.count_nonzero(g["node_type"] != LEAF))
+        if k > lo and (nodes + n > TRAIN_NODES or pairs + w * w > TRAIN_PAIRS):
+            chunks.append((lo, k))
+            lo, nodes, pairs = k, 0, 0
+        nodes, pairs = nodes + n, pairs + w * w
+    if lo < len(graphs):
+        chunks.append((lo, len(graphs)))
+    return chunks
 
 
 def read_container(raw: bytes):
@@ -332,8 +351,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     opt.zero_grad(set_to_none=True)
     policy_term = value_term = 0.0
     coefficient = header["value_coefficient"]
-    for lo in range(0, len(graphs), TRAIN_BATCH):
-        hi = min(lo + TRAIN_BATCH, len(graphs))
+    for lo, hi in train_chunks(graphs):
         t0 = time.perf_counter()
         p = plan(graphs[lo:hi], config, model.device, masks[lo:hi])
         t1 = time.perf_counter()
