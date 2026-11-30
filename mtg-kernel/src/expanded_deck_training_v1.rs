@@ -280,8 +280,11 @@ impl ExpandedUpdateBackendV1 {
         // A net-8 update trained on the PyTorch server names that backend;
         // every other update (the entities update too, which runs beside a
         // net-8 server for its opponent) keeps the CPU's.
-        let remote = numerical_backend_v1();
-        let backend = if document["numerical_backend"] == remote { remote } else { "native-cpu-sequential" };
+        let backend = if remote_net8_configured_v1() && document["numerical_backend"] == REMOTE_NET8_BACKEND_V1 {
+            REMOTE_NET8_BACKEND_V1
+        } else {
+            "native-cpu-sequential"
+        };
         let mut expected = json!({
             "schema":"mtg-kernel-expanded-deck-update/v1",
             "numerical_backend":backend
@@ -5014,14 +5017,17 @@ fn replay_learner_groups_v1<'a>(
     Ok(groups)
 }
 
-/// The update receipt's numerical backend: the CPU's, or the PyTorch GPU
-/// server's when `MTG_NET8_SERVER` trains net-8 (`net8_remote_v1`).
-fn numerical_backend_v1() -> &'static str {
+/// The receipt backend of a net-8 update trained on the PyTorch GPU server
+/// (`net8_remote_v1`); every other update names the CPU's.
+const REMOTE_NET8_BACKEND_V1: &str = "pytorch-gpu-server-net8";
+
+/// Whether this process trains plain net-8 updates on the PyTorch server
+/// (`MTG_NET8_SERVER`): what admits their raised bound and their receipts.
+fn remote_net8_configured_v1() -> bool {
     #[cfg(unix)]
-    if crate::net8_remote_v1::server_v1().is_some() {
-        return "pytorch-gpu-server-net8";
-    }
-    "native-cpu-sequential"
+    return crate::net8_remote_v1::server_v1().is_some();
+    #[cfg(not(unix))]
+    false
 }
 
 /// The learner's groups of a trajectory read from its saved rows, without
@@ -6022,7 +6028,7 @@ fn execute_command_v1(
             ensure(
                 preparation_workers > 1
                     || source.e_learner.is_some()
-                    || numerical_backend_v1() != "native-cpu-sequential"
+                    || remote_net8_configured_v1()
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
@@ -6105,7 +6111,7 @@ fn execute_command_v1(
             ensure(
                 preparation_workers > 1
                     || source.e_learner.is_some()
-                    || numerical_backend_v1() != "native-cpu-sequential"
+                    || remote_net8_configured_v1()
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
@@ -7356,6 +7362,8 @@ fn execute_update_inner_v1(
         allow(unused_mut)
     )]
     let mut line_b_envelope: Option<Value> = None;
+    // Set by the branch that trains on the PyTorch server, for the receipt.
+    let mut trained_remotely = false;
     let update = match &loss_selection {
         ExpandedLossSelectionV1::GaeUniformKlRecoveryV1 {
             initial_adam_step,
@@ -7633,6 +7641,7 @@ fn execute_update_inner_v1(
                 }
                 #[cfg(unix)]
                 (ExpandedUpdateBackendV1::Cpu, _) if crate::net8_remote_v1::server_v1().is_some() => {
+                    trained_remotely = true;
                     crate::net8_remote_v1::train_v1(
                         &mut state,
                         &groups,
@@ -8112,7 +8121,7 @@ fn execute_update_inner_v1(
         }))),
         _ => None,
     };
-    let mut result = json!({"schema":"mtg-kernel-expanded-deck-update/v1", "complete":true, "source":source, "trajectories":trajectories, "checkpoint":checkpoint_pin, "before_state_sha256":before, "after_state_sha256":after, "adam_step":update.adam_step, "physical_decisions":groups.len(), "policy_substeps":update.selected_outputs.len(), "loss":update.loss, "policy_sum":update.policy_sum, "value_sum":update.value_sum, "checkpoint_readback":true, "numerical_backend":numerical_backend_v1(), "loss_identity":loss_selection.loss_identity_v1(), "claim":"engineering update only; no playing-strength or production-throughput claim"});
+    let mut result = json!({"schema":"mtg-kernel-expanded-deck-update/v1", "complete":true, "source":source, "trajectories":trajectories, "checkpoint":checkpoint_pin, "before_state_sha256":before, "after_state_sha256":after, "adam_step":update.adam_step, "physical_decisions":groups.len(), "policy_substeps":update.selected_outputs.len(), "loss":update.loss, "policy_sum":update.policy_sum, "value_sum":update.value_sum, "checkpoint_readback":true, "numerical_backend":if trained_remotely { REMOTE_NET8_BACKEND_V1 } else { "native-cpu-sequential" }, "loss_identity":loss_selection.loss_identity_v1(), "claim":"engineering update only; no playing-strength or production-throughput claim"});
     if let Some(section) = semantics.as_ref().map(CardSemanticsV1::section_v1) {
         result["card_semantics"] = json!({"binding": section.binding});
     }

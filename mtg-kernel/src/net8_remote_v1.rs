@@ -54,13 +54,21 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 }
 
 /// Makes the server hold `values` under their hash, once per process.
-fn held_v1(server: &str, values: &[f32]) -> Result<String, String> {
+/// The names this process has sent (held while loading, so concurrent first
+/// scores send a net once).
+fn loaded_v1() -> &'static Mutex<BTreeSet<String>> {
     static LOADED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    LOADED.get_or_init(Default::default)
+}
+
+/// Makes the server hold `values` under their hash, sending them unless
+/// this process already did; `resend` sends them again (the server keeps
+/// only its most recently used nets, so one it held may be gone).
+fn held_v1(server: &str, values: &[f32], resend: bool) -> Result<String, String> {
     let bytes = f32_bytes(values);
     let state: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    // Held while loading, so concurrent first scores send the net once.
-    let mut loaded = LOADED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if !loaded.contains(&state) {
+    let mut loaded = loaded_v1().lock().unwrap_or_else(|e| e.into_inner());
+    if resend || !loaded.contains(&state) {
         request_to(server, json!({"op": "net8_load", "state": state}), vec![("values", "<f4", values.len(), bytes)])?;
         loaded.insert(state.clone());
     }
@@ -127,7 +135,7 @@ pub(crate) fn collector_score_v1(
         return None;
     }
     if slot.0.is_none() {
-        let state = match eligible_v1(net).then(|| held_v1(&server, &parameters_v1(net))) {
+        let state = match eligible_v1(net).then(|| held_v1(&server, &parameters_v1(net), false)) {
             Some(Err(error)) => return Some(Err(error)),
             Some(Ok(state)) => Some(state),
             None => None,
@@ -136,8 +144,17 @@ pub(crate) fn collector_score_v1(
     }
     let state = slot.0.as_ref()?.as_ref()?;
     let actions = view.action_features.len() / ACTION_WIDTH_V1;
-    Some(submit_v1(&server, "net8_score_batch", pack_v1, state, decision_arrays_v1(view), actions))
+    let score = || submit_v1(&server, "net8_score_batch", pack_v1, state, decision_arrays_v1(view), actions);
+    Some(match score() {
+        // The server dropped this net (it keeps its most recently used):
+        // send it again and score once more.
+        Err(error) if error.contains(NOT_HELD_V1) => held_v1(&server, &parameters_v1(net), true).and_then(|_| score()),
+        other => other,
+    })
 }
+
+/// The server's refusal of a state it does not hold (`server.py` `Model.get`).
+const NOT_HELD_V1: &str = "server does not hold state";
 
 fn flat_v1(section: &[NativeNamedTensorRefV1<'_>]) -> Vec<f32> {
     section.iter().flat_map(|t| t.values.iter().copied()).collect()

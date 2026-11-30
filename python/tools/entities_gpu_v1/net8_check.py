@@ -195,7 +195,31 @@ def server_checks(net: Net8, decisions: list, want: list, rng: np.random.Generat
             "error" not in trained and len(trained["selected"]) == len(rows)
             and abs(trained["loss"] - (trained["policy_sum"] + c * trained["value_sum"]) / groups) < 1e-5)
         checks.update(first_step_checks(path, Path(tmp), rng))
+        checks.update(eviction_checks(path, decisions))
     return checks
+
+
+def eviction_checks(path: str, decisions: list) -> dict:
+    """The server keeps its eight most recently used states: after nine
+    more loads the first net is gone, and scoring it fails with the refusal
+    the Rust client (`net8_remote_v1`) answers by sending the net again,
+    after which it scores."""
+    arrays = packed(decisions[:4])
+    nets = []
+    for k in range(9):
+        net = Net8()
+        net.reset_seeded_parameters(100 + k)
+        values = net.flat().numpy()
+        nets.append((hashlib.sha256(values.tobytes()).hexdigest(), values))
+    for sha, values in nets:
+        ask(path, {"op": "net8_load", "state": sha}, {"values": values})
+    first, values = nets[0]
+    refused = ask(path, {"op": "net8_score_batch", "state": first}, arrays)
+    ask(path, {"op": "net8_load", "state": first}, {"values": values})
+    scored = ask(path, {"op": "net8_score_batch", "state": first}, arrays)
+    return {"an evicted net is refused as not held, and scores once sent again":
+            "server does not hold state" in str(refused.get("error", "")) and "error" not in scored
+            and len(scored["values"]) == 4}
 
 
 def train_twice_reference(net: Net8, steps: list, lr: float, c: float) -> list:
