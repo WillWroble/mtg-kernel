@@ -309,18 +309,52 @@ Fix `8872ff0fa`: a resend now asks the server whether it holds the net, under th
 
 Confirmed in source that concurrent net-8 eviction retries check whether the server already holds the state while holding the upload lock. Only the first recovery caller needs to resend the weights.
 
-### Open · High · Re-selecting a previously used recipe silently trains the wrong lineage
+### Fixed · High · Re-selecting a previously used recipe silently trains the wrong lineage
 
 I ran the real switch function with a stub initializer in a temporary root. Requesting `p2-capped → p2 → p2-capped` left `sources.json` pointing at the plain p2 container on the third call. The marker records that a switch happened sometime in the past. It does not identify the active source. Compare the requested recipe against the active source before returning, and use a distinct archive per transition or explicitly reject an unsupported switch before training. Test both repeated identical requests and switching back. [Recipe switch](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L93-L115)
 
-### Open · Medium · GPU parity can check the wrong recipe on resume
+### Fixed · Medium · GPU parity can check the wrong recipe on resume
 
 After a capped switch, an invocation that omits ENTITIES_RECIPE keeps the capped source in the manifest. When a stored game exists, the parity command independently defaults to plain p2 and can pass without exercising the capped forward used by the run. Read the parity configuration from the active pinned container. Check a capped run resumed without an environment override and assert that its parity fixture has logit cap 10 and zero leaf dropout. [Source selection](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L157-L163) · [Parity invocation](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L175-L184)
 
+Fix (this commit), for both findings:
+
+- **Recipe switch:** the active recipe is read from the entities source that `sources.json` pins, after checking the
+  file against its pinned hash. `entities-initial.bin` is the original p2, and `entities-initial-RECIPE.bin` is a
+  switch's. The "switched once" marker no longer decides anything. A request for the active recipe changes nothing.
+  Any other request archives the lineage to the first free `before-RECIPE[-K]`, and repins the source last, so an
+  interrupted switch is redone. Tests (`test_entities_compare_launcher_v1.py`, the script's functions against a stub
+  initializer):
+  - `p2-capped → p2 → p2-capped` ends on p2-capped, with each lineage in its own archive;
+  - repeating the active recipe moves nothing;
+  - a source that doesn't match its hash is refused.
+- **Parity recipe:** the parity check takes its recipe from the same active source, not from `ENTITIES_RECIPE`. A
+  run resumed without the variable after a capped switch reads `p2-capped` (tested). The check that the fixture then
+  carries cap 10 and no leaf dropout needs the real initializer, which this session can't build: not run.
+
 ## Follow-up review through `11c43c591d0d22198dc2ace716410b08827f055d`
 
-### Open · Medium · Scoring invalidates the collection’s trajectory hashes
+### Fixed · Medium · Scoring invalidates the collection’s trajectory hashes
 
 The collector records each trajectory’s path and SHA-256 in `collection.json`. Scoring now overwrites that path before it checks the seat’s episode IDs. In a temporary game fixture, `compacted()` preserved the scoring fields across two reads, but the first read changed the file’s SHA-256. A reader verifying the original receipt will reject the game, and a panel rejected for missing IDs has already lost its detailed rows. [Collector receipt](https://github.com/WillWroble/mtg-kernel/blob/11c43c591/mtg-kernel/src/expanded_deck_training_v1/phase1_parallel_collection.rs#L394-L410) · [Compaction and validation](https://github.com/WillWroble/mtg-kernel/blob/11c43c591/python/tools/entities_compare_v1.py#L217-L238)
 
 Validate the panel and its pins first. If disk use requires pruning, publish a separate compact scoring artifact with its own hashes before retiring the full collection. Test that a resumed evaluation reproduces the scores, every active receipt verifies, and a rejected panel retains its original files.
+
+Fix (this commit): scoring no longer writes the collected games. A seat's panel is scored only after every pinned
+game is checked against its receipt's SHA-256, and its IDs, completeness and checkpoint pair are checked. The scores
+are then published as `scored.json`: each game's episode and terminal, the pair, and the games' own SHA-256. Only
+after that are the full games deleted and the receipt renamed `collection.retired.json`, so no active receipt points
+at a missing or changed file. A resumed evaluation reads `scored.json` if it matches its hash, pair and panel;
+otherwise it sets the seat aside and collects again. A collection whose games no longer match their receipt (e.g. one
+compacted in place by `11c43c591d`) is set aside whole, as `seat-K.unverified-N`, and collected again. A panel that
+fails its checks stops with its files untouched. One full game, the first of the first panel retired, is kept as
+`ROOT/parity-game.json`; the launcher's PyTorch/Rust parity check reads that file instead of searching for
+`seat-0/episode-0000.json`, which no longer survives scoring.
+
+Tests (`test_entities_compare_v1.py`, against a stub collector):
+- scores are published and the full games retired, keeping one full game;
+- a resumed evaluation reproduces the scores without collecting again;
+- a tampered `scored.json` is set aside and collected again;
+- a game that no longer matches its receipt hash sends the whole seat aside, its files kept;
+- a wrong panel stops with every pinned file still matching its hash.
+

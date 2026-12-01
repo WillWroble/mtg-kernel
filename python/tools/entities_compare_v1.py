@@ -41,6 +41,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -199,15 +200,25 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
                       binary: Path) -> list[dict]:
     """One seat's panel games, collected unless a complete collection of
     exactly its panel, by this learner against this opponent, exists. An
-    interrupted collection, or one of another checkpoint pair, is set aside
-    and the seat collected again; anything else fails rather than score a
-    partial or mixed panel."""
+    interrupted collection, one of another checkpoint pair, or one whose
+    games no longer match their receipt's hashes is set aside and the seat
+    collected again; anything else fails rather than score a partial or
+    mixed panel. A verified panel is published as ``scored.json`` (each
+    game's episode and terminal, with their own hash) before its full games
+    and receipt are retired: a full game is megabytes and a panel has 1,944."""
     out = root / f"seat-{seat}"
     config = ndb.panel_config("h2h", learner, opponent, decks, str(out), workers, learner_seat=seat)
     expected = sorted(episode["id"] for episode in config["episodes"])
-    receipt_path = out / "collection.json"
-    if out.exists() and not receipt_path.exists():
+    scored_path, receipt_path = out / "scored.json", out / "collection.json"
+    if scored_path.exists():
+        games = scored_games(scored_path, learner, opponent, expected)
+        if games is not None:
+            return games
+        set_aside(out, "other-pair")
+    elif out.exists() and not receipt_path.exists():
         set_aside(out, "incomplete")
+    elif out.exists() and not verified(receipt_path):
+        set_aside(out, "unverified")
     elif out.exists() and not same_pair(out, learner, opponent):
         set_aside(out, "other-pair")
     if not out.exists():
@@ -215,26 +226,61 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
         path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
         subprocess.run([str(binary), str(path)], check=True)
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    trajectories = [compacted(Path(pin["path"])) for pin in receipt["trajectories"]]
+    pins = receipt["trajectories"]
+    trajectories = [json.loads(Path(pin["path"]).read_text(encoding="utf-8")) for pin in pins]
     ids = sorted(trajectory["episode"]["id"] for trajectory in trajectories)
-    if receipt.get("complete") is not True or ids != expected or not same_pair(out, learner, opponent):
+    if (receipt.get("complete") is not True or ids != expected or not verified(receipt_path)
+            or not same_pair(out, learner, opponent)):
         raise SystemExit(f"seat {seat}: the collection is not exactly its {len(expected)}-case panel")
-    return trajectories
+    games = [{k: trajectory[k] for k in SCORED_KEYS} for trajectory in trajectories]
+    publish(scored_path, {"source": learner, "opponent": opponent, "games": games, "sha256": games_sha256(games)})
+    # One full game stays, for the launcher's PyTorch/Rust parity check.
+    keep = root.parent / "parity-game.json"
+    if seat == 0 and not keep.exists():
+        partial = keep.with_name(keep.name + ".partial")
+        shutil.copyfile(pins[0]["path"], partial)
+        os.replace(partial, keep)
+    for pin in pins:
+        Path(pin["path"]).unlink()
+    receipt_path.rename(out / "collection.retired.json")
+    return games
 
 
 SCORED_KEYS = ("episode", "terminal")
 
 
-def compacted(path: Path) -> dict:
-    """A panel game reduced, in place, to what scoring and ``same_pair``
-    read: a full game is megabytes and a panel has 1,944."""
-    trajectory = json.loads(path.read_text(encoding="utf-8"))
-    if trajectory.keys() - set(SCORED_KEYS):
-        trajectory = {k: trajectory[k] for k in SCORED_KEYS}
-        partial = path.with_name(path.name + ".partial")
-        partial.write_text(json.dumps(trajectory, separators=(",", ":")) + "\n", encoding="utf-8")
-        os.replace(partial, path)
-    return trajectory
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def games_sha256(games: list[dict]) -> str:
+    return hashlib.sha256(json.dumps(games, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def publish(path: Path, document: dict) -> None:
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(document, separators=(",", ":")) + "\n", encoding="utf-8")
+    os.replace(partial, path)
+
+
+def verified(receipt_path: Path) -> bool:
+    """Whether every game the receipt pins exists with its pinned hash."""
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    return all(Path(pin["path"]).is_file() and sha256_file(Path(pin["path"])) == pin["sha256"]
+               for pin in receipt["trajectories"])
+
+
+def scored_games(path: Path, learner: dict, opponent: dict, expected: list[str]) -> list[dict] | None:
+    """A published panel's games if it is exactly this pair's panel and
+    matches its own hash, else None."""
+    scored = json.loads(path.read_text(encoding="utf-8"))
+    games = scored["games"]
+    if (scored.get("sha256") != games_sha256(games) or scored.get("source") != learner
+            or scored.get("opponent") != opponent
+            or any(game["episode"].get("opponent") != opponent for game in games)
+            or sorted(game["episode"]["id"] for game in games) != expected):
+        return None
+    return games
 
 
 def same_pair(out: Path, learner: dict, opponent: dict) -> bool:

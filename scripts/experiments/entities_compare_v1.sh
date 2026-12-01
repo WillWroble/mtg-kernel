@@ -85,18 +85,46 @@ run_arms() {
     return "$failed"
 }
 
-# Once per ROOT and RECIPE (ENTITIES_RECIPE, an entities_init_v1 recipe):
-# a fresh entities initial state of RECIPE (seed 1) becomes the entities
-# source in ROOT/sources.json (net-8's source is untouched), and the
-# entities arm's blocks and every evaluation so far move to
-# ROOT/before-RECIPE, so the entities arm trains again from block 1 and the
-# milestone evaluations compare the new lineage.
+# The entities recipe of the active entities source: the initial state that
+# ROOT/sources.json pins (its hash checked), `entities-initial.bin` being the
+# comparison's original p2 and `entities-initial-RECIPE.bin` a switch's.
+active_entities_recipe() {
+    python3 - "$ROOT/sources.json" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+pin = json.loads(Path(sys.argv[1]).read_text())["entities"]["e_learner"]["initial"]
+path = Path(pin["path"])
+if hashlib.sha256(path.read_bytes()).hexdigest() != pin["sha256"]:
+    sys.exit(f"the pinned entities source {path} does not match its hash")
+match = re.fullmatch(r"entities-initial(?:-(.+))?\.bin", path.name)
+if not match:
+    sys.exit(f"cannot tell the recipe of the entities source {path}")
+print(match.group(1) or "p2")
+PY
+}
+
+# Makes RECIPE (ENTITIES_RECIPE, an entities_init_v1 recipe) the entities
+# arm's recipe, unless it already is: a fresh initial state of RECIPE (seed
+# 1) becomes the entities source in ROOT/sources.json (net-8's source is
+# untouched), after the entities arm's blocks and every evaluation so far
+# move to a new ROOT/before-RECIPE[-K], so the arm trains again from block 1
+# and the milestone evaluations compare the new lineage.
 switch_entities_recipe() {
-    local recipe=$1 before="$ROOT/before-$1" path
-    [ -e "$before/switched" ] && return 0
+    local recipe=$1 active before path k=1 item
+    active=$(active_entities_recipe) || return 1
+    [ "$active" = "$recipe" ] && return 0
+    before="$ROOT/before-$recipe"
+    while [ -e "$before" ]; do
+        k=$((k + 1))
+        before="$ROOT/before-$recipe-$k"
+    done
     mkdir -p "$before" "$ROOT/sources"
     path="$ROOT/sources/entities-initial-$recipe.bin"
     target/release/entities_init_v1 init "$path" 1 "$recipe"
+    for item in "$ROOT/entities" "$ROOT"/eval-block-* "$ROOT"/eval-e*; do
+        [ -e "$item" ] && mv "$item" "$before/"
+    done
+    # Last, so an interrupted switch is redone in full.
     python3 - "$ROOT/sources.json" "$path" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -107,11 +135,7 @@ partial = sources.with_name(sources.name + ".partial")
 partial.write_text(json.dumps(data) + "\n")
 partial.replace(sources)
 PY
-    local item
-    for item in "$ROOT/entities" "$ROOT"/eval-block-* "$ROOT"/eval-e*; do
-        [ -e "$item" ] && mv "$item" "$before/"
-    done
-    echo "$(date -u) switched the entities arm to $recipe" > "$before/switched"
+    echo "$(date -u) switched the entities arm from $active to $recipe" > "$before/switched"
 }
 
 # The workflow itself, run under the deadline by `main`.
@@ -172,11 +196,13 @@ workflow() {
         local names=(entities) servers="" name _
         # The entities recipe's PyTorch forward against the Rust one (whose
         # forward scores the evaluations) on a stored game's graphs.
-        local game
-        game=$(find "$ROOT" -path '*/seat-0/episode-0000.json' -print -quit)
-        if [ -n "$game" ]; then
+        # The game is the one full game an evaluation keeps
+        # (entities_compare_v1.py); the recipe is the active source's.
+        if [ -s "$ROOT/parity-game.json" ]; then
+            local recipe
+            recipe=$(active_entities_recipe) || return 1
             rm -rf "$ROOT/parity-fixture"
-            target/release/entities_init_v1 parity "$game" "$ROOT/parity-fixture" 200 "${ENTITIES_RECIPE:-p2}"
+            target/release/entities_init_v1 parity "$ROOT/parity-game.json" "$ROOT/parity-fixture" 200 "$recipe"
             python3 python/tools/entities_gpu_v1/parity_check.py "$ROOT/parity-fixture" --device cuda \
                 > "$ROOT/parity_check.log" 2>&1 || {
                 echo "the entities PyTorch/Rust parity check failed; see $ROOT/parity_check.log" >&2
