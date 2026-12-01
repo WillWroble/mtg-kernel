@@ -1,4 +1,4 @@
-"""Checks ``magezero.py`` on hand-built states shaped as XMage's
+"""Checks ``entity_net.py`` on hand-built states shaped as XMage's
 StateEncoder writes them (addNode / addFeature semantics): MageZero's
 preprocessing runs, the opponent's hand is cut, flattening keeps every
 candidate, each decision type reads its own head, and vocab growth follows
@@ -13,7 +13,7 @@ import argparse
 import numpy as np
 import torch
 
-import magezero as mz
+import entity_net as mz
 
 fid = mz.mz_vocab.feature_id
 

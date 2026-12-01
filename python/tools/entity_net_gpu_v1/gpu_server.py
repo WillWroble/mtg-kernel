@@ -1,8 +1,8 @@
-"""MageZero's entity net (``magezero.py``) on the GPU for the RT1 trainer:
+"""MageZero's entity net (``entity_net.py``) on the GPU for the RT1 trainer:
 batched scoring for every collection thread, and the update's GAE loss and
 Adam step.
 
-    MAGEZERO_SRC=.../src/magezero python mz_server.py --socket PATH [--device cuda]
+    MAGEZERO_SRC=.../src/magezero python gpu_server.py --socket PATH [--device cuda]
         [--max-batch 256] [--stats SECONDS]
 
 Framing as ``entities_gpu_v1/server.py`` (a little-endian u32 header length,
@@ -40,7 +40,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-import magezero as mz
+import entity_net as mz
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gpu_wire_v1 import STATS, gae_terms, recv_message, send_json  # noqa: E402

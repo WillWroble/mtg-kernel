@@ -1,6 +1,6 @@
 """The wire format and shared training terms of the RT1 GPU servers
 (``entities_gpu_v1/server.py`` for the entities net and net-8,
-``magezero_gpu_v1/server.py`` for MageZero's entity net): message framing
+``entity_net_gpu_v1/gpu_server.py`` for the entity net): message framing
 (a little-endian u32 header length, a JSON header, then the header's
 arrays), the servers' timing windows, and the GAE loss terms.
 """

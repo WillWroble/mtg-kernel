@@ -22,8 +22,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-import magezero as mz
-import mz_server as server
+import entity_net as mz
+import gpu_server as server
 from magezero_check import sample
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
