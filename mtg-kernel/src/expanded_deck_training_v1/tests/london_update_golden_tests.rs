@@ -108,6 +108,7 @@ fn episode(
         max_policy_steps: 1_000_000,
         max_stack_objects: None,
         runtime_rules: None,
+        combat_decisions: Default::default(),
         reset: None,
         opening: Some(PauperOpeningV1::LondonV1),
         mulligan_modes: Some([Learned, Learned]),

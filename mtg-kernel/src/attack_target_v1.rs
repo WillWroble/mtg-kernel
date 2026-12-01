@@ -79,7 +79,19 @@ pub(crate) fn begin(state: &mut GameState, attackers: &[ObjectId]) -> bool {
     true
 }
 
+/// The pending declaration's current attacker's candidates. Asked only
+/// while a declaration is pending (`decision` and `answer` check it first).
 fn candidates(state: &GameState) -> Vec<Target> {
+    pending(state).map_or_else(
+        |_| Vec::new(),
+        |pending| candidates_for(state, pending.attackers[pending.chosen.len()]),
+    )
+}
+
+/// What `attacker` may attack: the defending player, then their
+/// planeswalkers in battlefield order. The policy surface's XMage attacks
+/// offer these before the declaration.
+pub(crate) fn candidates_for(state: &GameState, attacker: ObjectId) -> Vec<Target> {
     let defender = state.active_player.opponent();
     std::iter::once(Target::Player(defender))
         .chain(
@@ -89,13 +101,9 @@ fn candidates(state: &GameState) -> Vec<Target> {
         )
         .filter(|&target| {
             !cfg!(feature = "eternal-fixtures")
-                || pending(state).is_ok_and(|pending| {
-                    crate::eternal_cube_c6b_v1::ursine::attack_target_allowed(
-                        state,
-                        pending.attackers[pending.chosen.len()],
-                        target,
-                    )
-                })
+                || crate::eternal_cube_c6b_v1::ursine::attack_target_allowed(
+                    state, attacker, target,
+                )
         })
         .collect()
 }

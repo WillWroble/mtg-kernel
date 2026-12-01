@@ -397,3 +397,87 @@ fn w4_hidden_capture_equals_scoring_for_v4_and_v8() {
     v7.score_fast_session_v1(&session).unwrap();
     assert!(v7.diagnostic_last_hidden_v1(None).is_err());
 }
+
+/// XMage combat (`CombatDecisionsV1::Xmage`) on real games: net-8 (FlatV8)
+/// scores every attack and block decision at its unchanged widths, every
+/// option of one decision is a distinct row (features with its references),
+/// and the games end without a fail-closed halt.
+#[test]
+fn flat_v8_scores_xmage_combat_decisions_with_distinct_option_rows() {
+    use crate::policy_surface_v5::PolicyDecisionV5;
+    let mut v8 = v8_policy();
+    let mut chooser = v8_policy();
+    chooser.reset_sampling_v1([SEED, SEED + 1]);
+    let (mut attacks, mut blocks, mut no_blocks) = (0, 0, 0);
+    for (starting, decks) in [
+        (PlayerId::P0, ["Elves", "Affinity"]),
+        (PlayerId::P1, ["Rally", "Elves"]),
+        (PlayerId::P0, ["Affinity", "Faeries"]),
+        (PlayerId::P1, ["Elves", "Rally"]),
+    ] {
+        let mut session = session_v1(false, starting, decks);
+        session
+            .set_combat_decisions_v1(crate::policy_surface_v5::CombatDecisionsV1::Xmage)
+            .unwrap();
+        for _ in 0..4000 {
+            let FastActorResponseV1::Decision(d) = session.current_response() else {
+                break;
+            };
+            let scored = score_v8(&mut v8, &session);
+            let origin = &session.current.as_ref().unwrap().origin_decision;
+            if matches!(
+                origin,
+                PolicyDecisionV5::AttackerTarget { .. } | PolicyDecisionV5::BlockerTarget { .. }
+            ) {
+                let t = &scored.tensor;
+                let actions = t.action_features.len() / V8_WIDTH;
+                let refs = t.action_ref_action_indices.len();
+                let ref_width = t.action_ref_features.len() / refs.max(1);
+                let rows: std::collections::BTreeSet<Vec<i64>> = (0..actions)
+                    .map(|action| {
+                        let mut row: Vec<i64> = t.action_features
+                            [action * V8_WIDTH..(action + 1) * V8_WIDTH]
+                            .iter()
+                            .map(|x| i64::from(x.to_bits()))
+                            .collect();
+                        for r in 0..refs {
+                            if t.action_ref_action_indices[r] as usize == action {
+                                row.push(t.action_ref_node_indices[r]);
+                                row.push(t.action_ref_card_ids[r]);
+                                row.extend(
+                                    t.action_ref_features[r * ref_width..(r + 1) * ref_width]
+                                        .iter()
+                                        .map(|x| i64::from(x.to_bits())),
+                                );
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                assert_eq!(rows.len(), actions, "indistinct options at {origin:?}");
+                match origin {
+                    PolicyDecisionV5::AttackerTarget { .. } => attacks += 1,
+                    PolicyDecisionV5::BlockerTarget { options, .. } => {
+                        blocks += 1;
+                        no_blocks += usize::from(options.contains(&None) && options.len() > 1);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let selected = chooser.select_with_training_tensor_v4(&session).unwrap().0;
+            session.step(d.episode_id, d.step, selected).unwrap();
+        }
+        let FastActorResponseV1::Terminal(terminal) = session.current_response() else {
+            panic!("game did not end");
+        };
+        assert!(
+            !terminal.terminal_reason.contains("fail_closed"),
+            "{}",
+            terminal.terminal_reason
+        );
+    }
+    assert!(
+        attacks > 0 && blocks > 0 && no_blocks > 0,
+        "{attacks} {blocks} {no_blocks}"
+    );
+}

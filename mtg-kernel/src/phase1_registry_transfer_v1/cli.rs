@@ -121,6 +121,7 @@ fn inference_only_episode() -> Result<ExpandedEpisodeV1, String> {
         max_policy_steps: 100,
         max_stack_objects: None,
         runtime_rules: None,
+        combat_decisions: Default::default(),
         reset: None,
         opening: None,
         mulligan_modes: None,

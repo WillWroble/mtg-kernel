@@ -101,6 +101,7 @@ fn fixture(tag: &str) -> (TempTestDir, ExpandedModelSourceV1, Vec<PinnedFileV1>)
             max_policy_steps: 1000000,
             max_stack_objects: None,
             runtime_rules: None,
+            combat_decisions: Default::default(),
             reset: None,
             opening: None,
             mulligan_modes: None,
