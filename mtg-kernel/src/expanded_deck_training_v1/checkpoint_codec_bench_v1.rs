@@ -858,6 +858,7 @@ fn collect_v1(
             max_policy_steps: 1_000_000,
             max_stack_objects: None,
             runtime_rules: None,
+            combat_decisions: Default::default(),
             reset: None,
             opening: None,
             mulligan_modes: None,

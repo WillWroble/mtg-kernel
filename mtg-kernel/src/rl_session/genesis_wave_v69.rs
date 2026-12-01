@@ -74,10 +74,10 @@ fn normalized_origin_with_validated_state<'a>(
         || current.decision_kind
             != match &current.origin_decision {
                 PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-                PolicyDecisionV5::AttackerInclusion { .. } => {
+                PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
                     FastActorDecisionKindV1::AttackerInclusion
                 }
-                PolicyDecisionV5::BlockerInclusion { .. } => {
+                PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
                     FastActorDecisionKindV1::BlockerInclusion
                 }
             }

@@ -127,6 +127,7 @@ fn widened_b512_reproduces_b512_on_its_collected_decisions() {
             max_policy_steps: 1_000_000,
             max_stack_objects: None,
             runtime_rules: None,
+            combat_decisions: Default::default(),
             reset: None,
             opening: None,
             mulligan_modes: None,

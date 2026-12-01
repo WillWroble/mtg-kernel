@@ -1108,6 +1108,7 @@ fn net8_prepared_gae_update_defers_learner_replay_bit_exact_with_error_fallback_
         max_policy_steps: 1_000_000,
         max_stack_objects: None,
         runtime_rules: None,
+        combat_decisions: Default::default(),
         reset: None,
         opening: None,
         mulligan_modes: None,

@@ -304,6 +304,7 @@ fn episodes(lists: &[ExpandedDeckListV1], seeds: usize) -> Vec<ExpandedEpisodeV1
                         max_policy_steps: MAX_POLICY_STEPS,
                         max_stack_objects: None,
                         runtime_rules: Some(EpisodeRuntimeRulesV1::ResolutionBoundaryV1),
+                        combat_decisions: Default::default(),
                         reset: None,
                         opening: Some(PauperOpeningV1::LondonV1),
                         mulligan_modes: Some([

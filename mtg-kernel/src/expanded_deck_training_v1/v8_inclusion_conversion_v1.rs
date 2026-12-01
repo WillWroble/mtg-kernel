@@ -287,6 +287,7 @@ fn preservation_check_v1(
             max_policy_steps: 1_000_000,
             max_stack_objects: None,
             runtime_rules: None,
+            combat_decisions: Default::default(),
             reset: None,
             opening: game.london.then_some(PauperOpeningV1::LondonV1),
             mulligan_modes: game

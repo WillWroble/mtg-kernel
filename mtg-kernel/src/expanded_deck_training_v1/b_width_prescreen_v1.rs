@@ -605,6 +605,7 @@ pub(crate) fn episode_v1(
         max_policy_steps: c.max_policy_steps,
         max_stack_objects: None,
         runtime_rules: Some(c.runtime_rules),
+        combat_decisions: Default::default(),
         reset: None,
         opening: None,
         mulligan_modes: None,

@@ -167,6 +167,7 @@ fn end_to_end_binary_and_learner_only_trajectories_match_json_state_sha256_bit_f
             max_policy_steps: 1_000_000,
             max_stack_objects: None,
             runtime_rules: None,
+            combat_decisions: Default::default(),
             reset: None,
             opening: None,
             mulligan_modes: None,

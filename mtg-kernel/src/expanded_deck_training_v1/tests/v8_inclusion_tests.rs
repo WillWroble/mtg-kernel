@@ -89,6 +89,7 @@ fn v8_conversion_of_a_trained_checkpoint_preserves_outputs_and_trains() {
         max_policy_steps: 1_000_000,
         max_stack_objects: None,
         runtime_rules: None,
+        combat_decisions: Default::default(),
         reset: None,
         opening: None,
         mulligan_modes: None,

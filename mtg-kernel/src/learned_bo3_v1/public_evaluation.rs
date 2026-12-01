@@ -937,6 +937,7 @@ mod tests {
                 max_policy_steps: 40000,
                 opening_protocol: Bo3OpeningProtocolV1::KeepSevenV2,
                 runtime_rules: None,
+                combat_decisions: Default::default(),
             },
             registered: registered.clone(),
             postboard: Some(registered),

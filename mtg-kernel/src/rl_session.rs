@@ -2300,6 +2300,14 @@ fn flat_validate_current_decision_relations_v1(
         return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
     }
     let actor: PlayerSeatV1 = current.actor.into();
+    if matches!(
+        current.origin_decision,
+        PolicyDecisionV5::AttackerTarget { .. } | PolicyDecisionV5::BlockerTarget { .. }
+    ) {
+        // XMage combat: one row per offered option of the current unit (its
+        // exact menu is the origin check's); here, whose objects they name.
+        return flat_validate_xmage_combat_relations_v1(current, state);
+    }
     match current.decision_kind {
         FastActorDecisionKindV1::Surface => {
             if current.substep_index != 0
@@ -2499,6 +2507,54 @@ fn flat_validate_current_decision_relations_v1(
     Ok(())
 }
 
+/// An XMage combat decision's rows name the actor's attacker or blocker on
+/// the battlefield, and an opposing attacker or the attacked defender.
+fn flat_validate_xmage_combat_relations_v1(
+    current: &FastActorCurrentDecisionV1,
+    state: &crate::state::GameState,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    let own = |reference| {
+        flat_validate_controller_zone_v1(state, current.actor, reference, current.actor, Zone::Battlefield)
+    };
+    let opposing = |reference| {
+        flat_validate_controller_zone_v1(
+            state,
+            current.actor,
+            reference,
+            current.actor.opponent(),
+            Zone::Battlefield,
+        )
+    };
+    for candidate in &current.candidates {
+        match (&current.decision_kind, &candidate.semantic) {
+            (
+                FastActorDecisionKindV1::AttackerInclusion,
+                ActionSemanticV1::ChooseAttackerInclusion { attacker, .. }
+                | ActionSemanticV1::ChooseAttackTarget { attacker, .. },
+            ) => own(attacker)?,
+            (
+                FastActorDecisionKindV1::BlockerInclusion,
+                ActionSemanticV1::ChooseBlockerInclusion {
+                    attacker,
+                    blocker,
+                    include,
+                    ..
+                },
+            ) => {
+                own(blocker)?;
+                // No block names the blocker in the attacker slot.
+                if *include {
+                    opposing(attacker)?;
+                } else if attacker != blocker {
+                    return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
+                }
+            }
+            _ => return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
+        }
+    }
+    Ok(())
+}
+
 fn flat_target_matches_v1(reference: &TargetRefV1, target: Target) -> bool {
     match (reference, target) {
         (TargetRefV1::Player { player }, Target::Player(actual)) => {
@@ -2691,6 +2747,40 @@ fn flat_validate_origin_decision_common_scoped_v42(
                 ) {
                     return Err(invalid());
                 }
+            }
+            return Ok(());
+        }
+        PolicyDecisionV5::AttackerTarget {
+            player,
+            candidate_index,
+            candidate_count,
+            ..
+        }
+        | PolicyDecisionV5::BlockerTarget {
+            player,
+            candidate_index,
+            candidate_count,
+            ..
+        } => {
+            let kind = if matches!(current.origin_decision, PolicyDecisionV5::AttackerTarget { .. })
+            {
+                FastActorDecisionKindV1::AttackerInclusion
+            } else {
+                FastActorDecisionKindV1::BlockerInclusion
+            };
+            // The rows are exactly the decision's offered options, in order.
+            let expected = core_policy_action_candidates_v5(&current.origin_decision, state)
+                .map_err(|_| invalid())?;
+            if current.decision_kind != kind
+                || current.actor != *player
+                || current.substep_index != *candidate_index
+                || current.substep_count != *candidate_count
+                || expected.len() != current.candidates.len()
+                || expected.iter().zip(&current.candidates).any(|(e, c)| {
+                    e.semantic != c.semantic || e.policy_action != c.policy_action
+                })
+            {
+                return Err(invalid());
             }
             return Ok(());
         }
@@ -3709,6 +3799,46 @@ fn flat_validate_semantic_policy_pair_v1(
                 && ObjectId(blocker.arena_id) == *actual_blocker
                 && include == actual_include
         }
+        // XMage combat: see `core_policy_action_candidates_v5`.
+        (
+            ActionSemanticV1::ChooseAttackerInclusion {
+                actor,
+                attacker,
+                include,
+            },
+            PolicyActionV5::ChooseAttackerTarget {
+                actor: actual_actor,
+                attacker: actual_attacker,
+                defender,
+            },
+        ) => {
+            flat_player_id_v1(*actor) == *actual_actor
+                && ObjectId(attacker.arena_id) == *actual_attacker
+                && match defender {
+                    None => !include,
+                    Some(target) => *include && *target == Target::Player(actual_actor.opponent()),
+                }
+        }
+        // An attack on a planeswalker (the attack-target semantic) is refused
+        // above, as the engine's own attack-target decision is.
+        (
+            ActionSemanticV1::ChooseBlockerInclusion {
+                actor,
+                attacker,
+                blocker,
+                include,
+            },
+            PolicyActionV5::ChooseBlockerTarget {
+                actor: actual_actor,
+                blocker: actual_blocker,
+                attacker: actual_attacker,
+            },
+        ) => {
+            flat_player_id_v1(*actor) == *actual_actor
+                && ObjectId(blocker.arena_id) == *actual_blocker
+                && *include == actual_attacker.is_some()
+                && ObjectId(attacker.arena_id) == actual_attacker.unwrap_or(*actual_blocker)
+        }
         (
             ActionSemanticV1::OrderTriggers { order, .. },
             PolicyActionV5::Surface(SurfaceAction::Action(Action::OrderTriggers(actual))),
@@ -4178,14 +4308,18 @@ fn flat_scan_menu_v2(
     origin: &PolicyDecisionV5,
     mut candidates: Vec<CorePolicyActionCandidateV1>,
 ) -> Result<Vec<CorePolicyActionCandidateV1>, String> {
-    if matches!(origin, PolicyDecisionV5::Surface(_)) {
+    // An XMage combat decision offers only its feasible options already.
+    if !matches!(
+        origin,
+        PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::BlockerInclusion { .. }
+    ) {
         return Ok(candidates);
     }
     let feasible = surface.feasible_scan_answers(state, origin)?;
     candidates.retain(|candidate| match candidate.policy_action {
         PolicyActionV5::ChooseAttackerInclusion { include, .. }
         | PolicyActionV5::ChooseBlockerInclusion { include, .. } => feasible[usize::from(include)],
-        PolicyActionV5::Surface(_) => true,
+        _ => true,
     });
     Ok(candidates)
 }
@@ -5612,6 +5746,10 @@ impl FastActorSessionV1 {
         surface
             .set_action_window_seats_v1(template.surface.harness_surface().action_window_seats_v1())
             .expect("a fresh session surface accepts any priority-window rules");
+        // The combat decision style is session configuration too.
+        surface
+            .set_combat_decisions_v1(template.surface.combat_decisions_v1())
+            .expect("a fresh session surface has no combat scan");
         // The decision marks (lead ruling 7 (a)) carry over when the state
         // continues the template's committed stream (a fixture's edited
         // restart); otherwise they start empty.
@@ -8537,6 +8675,16 @@ impl FastActorSessionV1 {
         Ok(())
     }
 
+    /// Selects how this session's policy surface asks combat declarations
+    /// (`CombatDecisionsV1`). Set when the game is built, before any combat;
+    /// refused during a combat scan.
+    pub fn set_combat_decisions_v1(
+        &mut self,
+        mode: crate::policy_surface_v5::CombatDecisionsV1,
+    ) -> Result<(), String> {
+        self.surface.set_combat_decisions_v1(mode)
+    }
+
     /// Audit-only copy of the current canonical semantic action order.
     ///
     /// The fast actor deliberately omits semantic records from its hot
@@ -11176,10 +11324,10 @@ impl FastActorSessionV1 {
         }
         let decision_kind = match &surfaced {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } => {
+            PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
                 FastActorDecisionKindV1::AttackerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } => FastActorDecisionKindV1::BlockerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let mut current = FastActorCurrentDecisionV1 {
             actor,
@@ -16645,10 +16793,10 @@ mod tests {
         let (substep_index, substep_count) = origin_decision.substep();
         let decision_kind = match &origin_decision {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } => {
+            PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
                 FastActorDecisionKindV1::AttackerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } => FastActorDecisionKindV1::BlockerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let candidates = core_policy_action_candidates_v5(&origin_decision, &session.state)
             .expect("flat origin fixture must produce canonical candidates");
