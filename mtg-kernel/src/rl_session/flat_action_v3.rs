@@ -1520,10 +1520,12 @@ mod tests {
                     oracle.insert(blocks);
                 }
             }
-            let mut pending = vec![FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
-                state,
-                crate::policy_surface_v5::CombatDecisionsV1::Xmage,
-            )];
+            let mut pending = vec![
+                FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
+                    state,
+                    crate::policy_surface_v5::CombatDecisionsV1::Xmage,
+                ),
+            ];
             let mut actual = BTreeSet::new();
             while let Some(session) = pending.pop() {
                 assert_eq!(

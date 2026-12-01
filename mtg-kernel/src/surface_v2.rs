@@ -1512,6 +1512,18 @@ impl HarnessSurfaceV2 {
         }
     }
 
+    /// The policy surface's XMage blocks answer the whole reshape at once:
+    /// after one attacker's answer, this presents the next attacker exactly
+    /// as `next_decision` first would, or, with none left to ask, sends the
+    /// engine the accumulated blocks then and there instead of on the next
+    /// `next_decision`. It never advances the engine past the declaration.
+    pub(crate) fn next_blockers_subdecision_v1(
+        &mut self,
+        state: &mut GameState,
+    ) -> Option<SurfaceDecision> {
+        self.next_blockers_subdecision(state)
+    }
+
     /// Read-only legality preflight for the policy-v5 fast actor. It validates
     /// the complete blocker aggregate that would exist after answering the
     /// current per-attacker reshape without consuming the reshape or mutating

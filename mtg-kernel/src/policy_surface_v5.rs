@@ -242,8 +242,11 @@ enum CombatScanV5 {
     },
     /// `CombatDecisionsV1::Xmage` attacks: the eligible attackers sorted by
     /// id, and the defender chosen for each answered one (`None`: no attack).
+    /// The declaration lists the attackers in the engine's `eligible` order,
+    /// as the inclusion scan's does.
     AttackerTargets {
         player: PlayerId,
+        eligible: Vec<ObjectId>,
         ordered_candidates: Vec<ObjectId>,
         cursor: usize,
         chosen: Vec<Option<Target>>,
@@ -493,11 +496,13 @@ impl CombatScanV5 {
         let (candidates, cursor) = self.progress();
         let rest = &candidates[(cursor + 1)..];
         match self {
-            CombatScanV5::Attackers { selected, .. } => {
-                inclusion_keeps_a_legal_completion(selected, candidates[cursor], include, rest, |d| {
-                    engine::validate_declare_attackers(state, d)
-                })
-            }
+            CombatScanV5::Attackers { selected, .. } => inclusion_keeps_a_legal_completion(
+                selected,
+                candidates[cursor],
+                include,
+                rest,
+                |d| engine::validate_declare_attackers(state, d),
+            ),
             CombatScanV5::Blockers {
                 attacker, selected, ..
             } => inclusion_keeps_a_legal_completion(
@@ -659,20 +664,24 @@ impl CombatScanV5 {
         }
     }
 
-    /// The declaration a completed XMage scan commits: the attackers (in id
+    /// The declaration a completed XMage scan commits, in the order the
+    /// inclusion scans send it: the attackers (in the engine's eligible
     /// order) with their defenders, or the engine's `(blocker, attacker)`
     /// blocks.
     fn xmage_declaration(&self) -> Result<XmageDeclarationV1, String> {
         match self {
             CombatScanV5::AttackerTargets {
+                eligible,
                 ordered_candidates,
                 chosen,
                 ..
             } if chosen.len() == ordered_candidates.len() => Ok(XmageDeclarationV1::Attacks(
-                ordered_candidates
+                eligible
                     .iter()
-                    .zip(chosen)
-                    .filter_map(|(attacker, defender)| defender.map(|d| (*attacker, d)))
+                    .filter_map(|attacker| {
+                        let index = ordered_candidates.binary_search(attacker).ok()?;
+                        chosen[index].map(|defender| (*attacker, defender))
+                    })
                     .collect(),
             )),
             // In H2's attacker order, each attacker's blockers in its legal
@@ -1607,7 +1616,10 @@ impl PolicySurfaceV5 {
 
     /// Selects how combat declarations are asked. Refused while a combat
     /// scan is in progress, so a scan never changes style midway.
-    pub(crate) fn set_combat_decisions_v1(&mut self, mode: CombatDecisionsV1) -> Result<(), String> {
+    pub(crate) fn set_combat_decisions_v1(
+        &mut self,
+        mode: CombatDecisionsV1,
+    ) -> Result<(), String> {
         if self.scan.is_some() && mode != self.combat_decisions_v1 {
             return Err("combat decision style cannot change during a combat scan".into());
         }
@@ -1876,16 +1888,17 @@ impl PolicySurfaceV5 {
             .next_decision_with_stack_cap(state, max_stack_objects);
         let xmage = self.combat_decisions_v1 == CombatDecisionsV1::Xmage;
         match surfaced {
-            SurfaceDecision::Decision(Decision::DeclareAttackers {
-                player,
-                mut eligible,
-            }) if !eligible.is_empty() => {
+            SurfaceDecision::Decision(Decision::DeclareAttackers { player, eligible })
+                if !eligible.is_empty() =>
+            {
                 let binding = scan_binding(state, &self.inner, binding_mode)?;
                 self.scan = Some(if xmage {
-                    eligible.sort_unstable();
+                    let mut ordered_candidates = eligible.clone();
+                    ordered_candidates.sort_unstable();
                     CombatScanV5::AttackerTargets {
                         player,
-                        ordered_candidates: eligible,
+                        eligible,
+                        ordered_candidates,
                         cursor: 0,
                         chosen: Vec::new(),
                         binding,
@@ -2385,8 +2398,9 @@ impl PolicySurfaceV5 {
                         break;
                     }
                     match crate::attack_target_v1::decision(state) {
-                        Some(Decision::ChooseAttackTarget { attacker: asked, .. })
-                            if asked == attacker => {}
+                        Some(Decision::ChooseAttackTarget {
+                            attacker: asked, ..
+                        }) if asked == attacker => {}
                         _ => return Err("attack target order differs from the declaration".into()),
                     }
                     self.inner.apply(
@@ -2415,28 +2429,30 @@ impl PolicySurfaceV5 {
                     .collect();
                 self.inner
                     .apply(state, SurfaceAction::DeclareBlockersForAttacker(assigned))?;
-                let Some(reshape) = self.inner.public_context().blockers else {
+                if self.inner.public_context().blockers.is_none() {
                     // The last attacker's answer sent the engine the blocks.
                     return Ok(());
-                };
-                // H2 next presents the first queued attacker that still has
-                // an unassigned legal blocker. With none, H2's next decision
-                // sends the engine the accumulated blocks, which must then be
-                // the whole declaration.
-                let used: Vec<ObjectId> = reshape.accumulated.iter().map(|(b, _)| *b).collect();
-                if !reshape
-                    .remaining
-                    .iter()
-                    .any(|(_, legal)| legal.iter().any(|b| !used.contains(b)))
-                {
-                    if reshape.accumulated.len() != blocks.len() {
-                        return Err("XMage blocks name an attacker H2 skips".into());
-                    }
-                    return Ok(());
                 }
-                match self.inner.next_decision(state) {
-                    SurfaceDecision::DeclareBlockersForAttacker { .. } => {}
-                    _ => return Err("H2 left its blocker reshape early".into()),
+                // H2 presents the next queued attacker with an unassigned
+                // legal blocker or, with none left, sends the engine the
+                // accumulated blocks now, so the engine always has the
+                // declaration once the last blocker is answered.
+                match self.inner.next_blockers_subdecision_v1(state) {
+                    Some(SurfaceDecision::DeclareBlockersForAttacker { .. }) => {}
+                    Some(_) => return Err("H2 left its blocker reshape early".into()),
+                    None => {
+                        let declared: usize = state
+                            .engine
+                            .combat
+                            .blocked_by
+                            .iter()
+                            .map(|(_, blockers)| blockers.len())
+                            .sum();
+                        if !state.engine.combat.blockers_declared || declared != blocks.len() {
+                            return Err("XMage blocks name an attacker H2 skips".into());
+                        }
+                        return Ok(());
+                    }
                 }
             },
         }

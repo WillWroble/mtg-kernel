@@ -334,10 +334,11 @@ impl FastActorSessionV1 {
         }
         let decision_kind = match &surfaced {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
-                FastActorDecisionKindV1::AttackerInclusion
+            PolicyDecisionV5::AttackerInclusion { .. }
+            | PolicyDecisionV5::AttackerTarget { .. } => FastActorDecisionKindV1::AttackerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
+                FastActorDecisionKindV1::BlockerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         self.flat_action_cache_spare = None;
         self.flat_action_cache_spare_v2 = None;
