@@ -368,7 +368,8 @@ impl From<Target> for TargetKey {
 /// branch's per-creature decisions.
 #[derive(Default)]
 struct CombatOverlay {
-    attacking: Vec<ObjectId>,
+    /// Attackers already declared in the scan, with their defender.
+    attacking: Vec<(ObjectId, TargetKey)>,
     blocks: Vec<(ObjectId, ObjectId)>,
     passed: Vec<ObjectId>,
 }
@@ -409,7 +410,8 @@ fn combat_inclusion_v1(
                     TargetKey::Stop
                 });
             }
-            overlay.attacking.extend_from_slice(selected);
+            let defender = TargetKey::Player(player.opponent());
+            overlay.attacking.extend(selected.iter().map(|&a| (a, defender)));
             overlay.passed.extend_from_slice(answered);
             Some(DecisionInfo {
                 ty: DecisionTypeV1::ChooseTarget,
@@ -434,6 +436,43 @@ fn combat_inclusion_v1(
                 .extend(selected.iter().map(|&b| (b, *attacker)));
             overlay.passed.extend_from_slice(answered);
             let _ = state;
+            Some(DecisionInfo {
+                ty: DecisionTypeV1::ChooseTarget,
+                text:
+                    "choose which creature to block for {this}:Choose a target:attacking creature"
+                        .into(),
+                source: Some(*blocker),
+                option_kind: "",
+            })
+        }
+        // XMage combat (`CombatDecisionsV1::Xmage`): the same one-creature-at-a-time
+        // target choices, the answers so far read from the scan.
+        PolicyDecisionV5::AttackerTarget { attacker, .. } => {
+            let progress = surface.xmage_attack_progress_v1()?;
+            for &(id, defender) in &progress.decided {
+                micro.targets.push(defender.map_or(TargetKey::Stop, TargetKey::from));
+                overlay.passed.push(id);
+                if let Some(d) = defender {
+                    overlay.attacking.push((id, d.into()));
+                }
+            }
+            Some(DecisionInfo {
+                ty: DecisionTypeV1::ChooseTarget,
+                text: "attack with: {this} ?:Choose a target:player, planeswalker, or battle to attack"
+                    .into(),
+                source: Some(*attacker),
+                option_kind: "",
+            })
+        }
+        PolicyDecisionV5::BlockerTarget { blocker, .. } => {
+            let progress = surface.xmage_block_progress_v1()?;
+            for &(id, attacker) in &progress.decided {
+                micro.targets.push(attacker.map_or(TargetKey::Stop, TargetKey::Object));
+                overlay.passed.push(id);
+                if let Some(a) = attacker {
+                    overlay.blocks.push((id, a));
+                }
+            }
             Some(DecisionInfo {
                 ty: DecisionTypeV1::ChooseTarget,
                 text:
@@ -1625,12 +1664,15 @@ impl<'a> Enc<'a> {
             if self.overlay.passed.contains(&id) {
                 self.g.feature("PassedInCombat", parent);
             }
-            if s.engine.combat.attackers.contains(&id) || self.overlay.attacking.contains(&id) {
+            let declaring = self.overlay.attacking.iter().find(|(a, _)| *a == id).map(|&(_, d)| d);
+            if s.engine.combat.attackers.contains(&id) || declaring.is_some() {
                 self.g.feature("Attacking", parent);
-                let defender = crate::attack_target_v1::attacked_planeswalker(s, id)
-                    .map_or(TargetKey::Player(o.controller.opponent()), |pw| {
-                        TargetKey::Object(pw.object)
-                    });
+                let defender = declaring.unwrap_or_else(|| {
+                    crate::attack_target_v1::attacked_planeswalker(s, id)
+                        .map_or(TargetKey::Player(o.controller.opponent()), |pw| {
+                            TargetKey::Object(pw.object)
+                        })
+                });
                 self.process_target(defender, player, parent, "defender");
                 let mut blockers: Vec<ObjectId> = s
                     .engine
@@ -2101,6 +2143,12 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             } else {
                 stop_choosing_id()
             });
+        }
+        (PolicyActionV5::ChooseAttackerTarget { defender, .. }, _) => {
+            return defender.map_or(CandKey::Key(stop_choosing_id()), target_cand);
+        }
+        (PolicyActionV5::ChooseBlockerTarget { attacker, .. }, _) => {
+            return CandKey::Key(attacker.map_or_else(stop_choosing_id, object_key));
         }
         _ => {}
     }

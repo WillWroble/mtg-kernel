@@ -7,6 +7,7 @@
 //! `json-dir`, when given, also receives each sample's `LabeledStateWriter`
 //! arrays as JSON (for checking against MageZero's `dataset.py`).
 
+use mtg_kernel::policy_surface_v5::CombatDecisionsV1;
 use mtg_kernel::rl_session::{FastActorResponseV1, FastActorSessionV1};
 use mtg_kernel::xmage_graph_v1::{CandidateV1, DecisionTypeV1, XmageGraphV1};
 
@@ -54,17 +55,16 @@ fn target_already_chosen(state: &mtg_kernel::state::GameState) -> bool {
 fn kind_of(graph: &XmageGraphV1, state: &mtg_kernel::state::GameState) -> Option<usize> {
     let debug = graph.debug.as_ref()?;
     let has = |needle: &str| debug.actions.iter().any(|a| a.starts_with(needle));
+    let passed = debug.node_names.iter().any(|n| n == "PassedInCombat");
     match graph.decision_type {
         DecisionTypeV1::Priority if has("CastSpell") && has("ActivateAbility") => Some(0),
-        DecisionTypeV1::ChooseTarget if has("ChooseAttackerInclusion") => {
-            // mid-declaration: an earlier attacker was already decided
-            debug
-                .node_names
-                .iter()
-                .any(|n| n == "PassedInCombat")
-                .then_some(2)
+        // combat mid-declaration: an earlier attacker (blocker) was already decided
+        DecisionTypeV1::ChooseTarget if has("ChooseAttackerTarget") || has("ChooseAttackerInclusion") => {
+            passed.then_some(2)
         }
-        DecisionTypeV1::ChooseTarget if has("ChooseBlockerInclusion") => Some(3),
+        DecisionTypeV1::ChooseTarget if has("ChooseBlockerTarget") || has("ChooseBlockerInclusion") => {
+            passed.then_some(3)
+        }
         DecisionTypeV1::ChooseTarget
             if (has("ChooseTarget") || has("ChooseEffectTarget"))
                 && target_already_chosen(state) =>
@@ -106,6 +106,10 @@ fn main() {
                 decks.clone(),
             )
             .expect("reset");
+        // Will's combat, the standard for new runs (spec §7).
+        session
+            .set_combat_decisions_v1(CombatDecisionsV1::Xmage)
+            .expect("XMage combat");
         let mut step_us = 0.0;
         while let FastActorResponseV1::Decision(decision) = session.current_response() {
             decisions += 1;

@@ -839,14 +839,12 @@ fn blocks_keep_a_legal_completion(
 /// asked, each answered unit with its choice (`None`: no attack or no
 /// block), and the units still to ask, all in the scan's id order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct XmageCombatProgressV1<T> {
     pub current: ObjectId,
     pub decided: Vec<(ObjectId, Option<T>)>,
     pub remaining: Vec<ObjectId>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn xmage_progress<T: Copy>(
     units: &[ObjectId],
     cursor: usize,
@@ -1634,8 +1632,6 @@ impl PolicySurfaceV5 {
     /// The live XMage attack scan's progress: the attacker being asked,
     /// each answered attacker with its defender (`None`: no attack), and the
     /// attackers still to ask. None at every other decision.
-    // The state encoder reads these; until it lands only tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn xmage_attack_progress_v1(&self) -> Option<XmageCombatProgressV1<Target>> {
         match &self.scan {
             Some(CombatScanV5::AttackerTargets {
@@ -1651,7 +1647,6 @@ impl PolicySurfaceV5 {
     /// The live XMage block scan's progress: the blocker being asked, each
     /// answered blocker with the attacker it blocks (`None`: no block), and
     /// the blockers still to ask. None at every other decision.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn xmage_block_progress_v1(&self) -> Option<XmageCombatProgressV1<ObjectId>> {
         match &self.scan {
             Some(CombatScanV5::BlockerTargets {
@@ -1700,10 +1695,13 @@ impl PolicySurfaceV5 {
         self.scan.is_some()
     }
 
-    /// Read-only view of an open combat scan for the XMage graph encoder:
-    /// the candidates answered so far and the ones answered "include".
+    /// Read-only view of an open legacy (include/exclude) combat scan for the
+    /// XMage graph encoder: the candidates answered so far and the ones
+    /// answered "include". None for the XMage scans, which have
+    /// `xmage_attack_progress_v1` / `xmage_block_progress_v1`.
     pub(crate) fn combat_scan_progress_v1(&self) -> Option<(&[ObjectId], &[ObjectId])> {
         match self.scan.as_ref()? {
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => None,
             CombatScanV5::Attackers {
                 ordered_candidates,
                 cursor,
