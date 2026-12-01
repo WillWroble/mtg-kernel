@@ -258,6 +258,7 @@ fn collect(
                     tensor,
                     sampler_identity: decision_sampler_identity_v1(scores.logits.len())
                         .map(str::to_owned),
+                    xgraph: None,
                 });
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
             }

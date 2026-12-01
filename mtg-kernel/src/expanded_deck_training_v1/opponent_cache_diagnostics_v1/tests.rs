@@ -145,6 +145,7 @@ fn fresh_source_v1(root: &Path) -> (ExpandedModelSourceV1, Vec<PathBuf>) {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     (source, read)
 }
@@ -325,6 +326,7 @@ fn fresh_source_variant_v1(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     (source, read)
 }

@@ -1082,6 +1082,7 @@ fn net8_prepared_gae_update_defers_learner_replay_bit_exact_with_error_fallback_
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let deck = |id: &str| {
         let registration =

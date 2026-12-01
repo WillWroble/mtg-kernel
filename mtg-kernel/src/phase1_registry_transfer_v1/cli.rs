@@ -358,6 +358,7 @@ mod tests {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         // This is deliverable 1's own confirmation: the transfer source this
         // CLI just wrote loads for evaluation through the exact function

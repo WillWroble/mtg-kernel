@@ -389,9 +389,11 @@ Fix (this commit), for both findings:
 
 I scored the three-game fixture, moved its evaluation directory, created a replacement episode at its old path, then read the archived seat again. The read returned scores and deleted the replacement. Every score read calls `retire`, even after cleanup finished. The retired receipt keeps absolute paths into the old directory, which a recipe switch can reuse. Record completion so subsequent reads skip deletion, and confine pending cleanup to verified files inside the seat being retired. Keep the moved-directory reproduction as a regression test. [Retirement](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/entities_compare_v1.py#L253-L262)
 
-### Open · High · Vocabulary growth discards Adam history for existing embedding rows
+### Fixed · High · Vocabulary growth discards Adam history for existing embedding rows
 
 MageZero replaces the embedding parameter when it grows a table. After growth, `regrow_optimizer` indexes the old optimizer by parameter identity and looks up the **new** parameter. That lookup misses, so the table loses its step counter and both moments for previously trained rows. Capture optimizer state by parameter name before growth, then transfer the existing rows and zero only the appended rows. Test a trained table across two separate vocabulary expansions. Verified by tracing the pinned upstream resize and the server’s transfer code. [Upstream resize](https://github.com/WillWroble/magezero/blob/ee6876b/src/magezero/model.py) · [Optimizer transfer](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/magezero_gpu_v1/mz_server.py#L83-L102)
+
+**Resolution.** `gpu_server.py` takes Adam's state by parameter name (`Held.moments`) before `count` grows a table and hands it to `regrow_optimizer`, which keeps the old rows' moments and step and zeroes the appended rows. `server_check.py` now trains across a growth in process and checks the leaf table's step count continues (4 after four steps; the old transfer gave 1).
 
 ### Open · Medium · The MageZero socket accepts unrestricted checkpoint deserialization
 

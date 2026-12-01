@@ -21,6 +21,12 @@ CLI:
       --workers W --binary PATH [--max-new-iterations K] [--merge M]
       [--learning-rate LR] [--preparation-workers P]
       [--max-batch-mebibytes MIB] [--max-prepared-mebibytes MIB] [--driver-arg ARG]...
+      [--learner entities|xgraph]
+  (``--learner xgraph``: the entities arm is the x-graph learner, MageZero's
+  entity net on XMage graphs, source ``xgraph`` of ``entities_init_v1
+  xsources``, and every episode of both arms and of the evaluation plays
+  XMage combat, ``"combat_decisions": "xmage"``; give it to both arms and
+  to ``eval``.)
   (``--merge`` makes every M consecutive updates of a block one update of
   10*M games; ``--learning-rate`` replaces the baseline's; the preparation
   workers, trajectory bound and prepared tensor bound go to the native
@@ -56,6 +62,22 @@ RUN = "r1"
 FIXED_ID = "fresh-net8"
 
 
+def source_key(arm: str, learner: str) -> str:
+    """The sources entry of ``arm``: the x-graph learner's for the entities arm under ``--learner xgraph``."""
+    return "xgraph" if arm == "entities" and learner == "xgraph" else arm
+
+
+def combat_decisions(learner: str) -> str | None:
+    """XMage combat for every game of an x-graph comparison, else the legacy order (no field)."""
+    return "xmage" if learner == "xgraph" else None
+
+
+def set_combat(episodes: list[dict], combat: str | None) -> None:
+    if combat is not None:
+        for episode in episodes:
+            episode["combat_decisions"] = combat
+
+
 def merge_iterations(config: dict, merge: int) -> None:
     """Makes every ``merge`` consecutive iterations of ``config`` one, in
     order (the last may be shorter)."""
@@ -66,7 +88,8 @@ def merge_iterations(config: dict, merge: int) -> None:
 
 def block_config(source: dict, fixed: dict, block: int, decks_path: Path, workers: int, native: Path,
                  merge: int = 1, learning_rate: float | None = None, preparation_workers: int = 1,
-                 max_batch_mebibytes: int | None = None, max_prepared_mebibytes: int | None = None) -> dict:
+                 max_batch_mebibytes: int | None = None, max_prepared_mebibytes: int | None = None,
+                 combat: str | None = None) -> dict:
     config = ndb.block_config({
         "run": RUN, "block": block, "runtime_decks": str(decks_path), "initial_source": source,
         "fixed_opponent": fixed, "update_backend": {"kind": "cpu"}, "collection_workers": workers,
@@ -83,6 +106,7 @@ def block_config(source: dict, fixed: dict, block: int, decks_path: Path, worker
         for episode in iteration["episodes"]:
             if episode["opponent"].get("kind") == "fixed":
                 episode["opponent"]["id"] = FIXED_ID
+        set_combat([entry["episode"] for entry in iteration["episodes"]], combat)
     return config
 
 
@@ -148,7 +172,7 @@ def restart(arm: str, block: int, path: Path, native: Path, reason: str) -> None
 
 def run(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
-    fresh, fixed = sources[args.arm], sources["net8"]
+    fresh, fixed = sources[source_key(args.arm, args.learner)], sources["net8"]
     root = args.root.resolve() / args.arm
     root.mkdir(parents=True, exist_ok=True)
     decks = Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
@@ -164,7 +188,7 @@ def run(args: argparse.Namespace) -> None:
             # build of another commit or tree).
             config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
                                   args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
-                                  args.max_prepared_mebibytes)
+                                  args.max_prepared_mebibytes, combat_decisions(args.learner))
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
             if old is not None and old != config:
                 restart(args.arm, block, path, native, "changed config")
@@ -185,8 +209,8 @@ def run(args: argparse.Namespace) -> None:
         print(json.dumps({"arm": args.arm, "block": block, "final_checkpoint": source["checkpoint"]}), flush=True)
 
 
-def arm_source(sources: dict, arm: str, root: Path, blocks: int) -> dict:
-    return {**sources[arm], "checkpoint": final_checkpoint(root.resolve() / arm / f"block-{blocks:02d}")}
+def arm_source(sources: dict, arm: str, root: Path, blocks: int, learner: str = "entities") -> dict:
+    return {**sources[source_key(arm, learner)], "checkpoint": final_checkpoint(root.resolve() / arm / f"block-{blocks:02d}")}
 
 
 def win_rate(scores: list[float]) -> dict:
@@ -197,7 +221,7 @@ def win_rate(scores: list[float]) -> dict:
 
 
 def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, root: Path, workers: int,
-                      binary: Path) -> list[dict]:
+                      binary: Path, combat: str | None = None) -> list[dict]:
     """One seat's panel games, collected unless a complete collection of
     exactly its panel, by this learner against this opponent, exists. An
     interrupted collection, one of another checkpoint pair, or one whose
@@ -208,6 +232,7 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
     and receipt are retired: a full game is megabytes and a panel has 1,944."""
     out = root / f"seat-{seat}"
     config = ndb.panel_config("h2h", learner, opponent, decks, str(out), workers, learner_seat=seat)
+    set_combat(config["episodes"], combat)
     expected = sorted(episode["id"] for episode in config["episodes"])
     scored_path, receipt_path = out / "scored.json", out / "collection.json"
     if scored_path.exists():
@@ -314,8 +339,8 @@ def evaluate(args: argparse.Namespace) -> None:
     against = args.blocks if args.opponent_blocks is None else args.opponent_blocks
     if args.blocks < 1 or against < 1:
         raise SystemExit(f"checkpoint blocks must be positive, not {args.blocks} and {against}")
-    learner = arm_source(sources, "entities", args.root, args.blocks)
-    opponent = arm_source(sources, args.opponent_arm, args.root, against)
+    learner = arm_source(sources, "entities", args.root, args.blocks, args.learner)
+    opponent = arm_source(sources, args.opponent_arm, args.root, against, args.learner)
     # Any other pairing than a milestone's gets its own directory.
     tag = "n" if args.opponent_arm == "net8" else "e"
     milestone = against == args.blocks and args.opponent_arm == "net8"
@@ -325,7 +350,8 @@ def evaluate(args: argparse.Namespace) -> None:
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
     scores, by_deck = [], {}
     for seat in (0, 1):  # a collection holds at most 1,024 episodes
-        for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary):
+        for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary,
+                                            combat_decisions(args.learner)):
             terminal, episode = trajectory["terminal"], trajectory["episode"]
             reward = terminal["terminal_reward"][episode["learner_seat"]]
             score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5
@@ -360,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--max-batch-mebibytes", type=int)
     run_parser.add_argument("--max-prepared-mebibytes", type=int)
     run_parser.add_argument("--driver-arg", action="append", default=[])
+    run_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
     eval_parser = sub.add_parser("eval")
     eval_parser.add_argument("--sources", type=Path, required=True)
     eval_parser.add_argument("--blocks", type=int, required=True)
@@ -371,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="the opponent's block (default: the entities block)")
     eval_parser.add_argument("--opponent-arm", choices=("net8", "entities"), default="net8",
                              help="the opponent's arm (entities: an earlier entities checkpoint)")
+    eval_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
     args = parser.parse_args(argv)
     (run if args.op == "run" else evaluate)(args)
     return 0

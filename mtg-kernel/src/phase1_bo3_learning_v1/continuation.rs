@@ -1146,6 +1146,7 @@ pub fn update_bo3_gameplay_v1(
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         let (readback, checkpoint) = load_state(&source)?;
         require(
@@ -1273,6 +1274,7 @@ pub fn update_bo3_gameplay_v1(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let (readback, restored) = load_state(&source)?;
     require(

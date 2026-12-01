@@ -371,6 +371,7 @@ pub fn net8_source_v1(root: &Path) -> Result<ExpandedModelSourceV1, String> {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     })
 }
 

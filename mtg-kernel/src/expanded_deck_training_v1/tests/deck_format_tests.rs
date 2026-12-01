@@ -312,6 +312,7 @@ fn searched(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     });
     searched.opponent_search = Some(pin("search.json"));
     searched

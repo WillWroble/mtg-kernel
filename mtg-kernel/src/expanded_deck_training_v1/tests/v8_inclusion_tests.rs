@@ -137,6 +137,7 @@ fn v8_conversion_of_a_trained_checkpoint_preserves_outputs_and_trains() {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let parent = iterate(&v4_source, "v4-parent", 2_026_103_001);
     let receipt = convert_checkpoint_to_v8_inclusion_v1(&V8ConversionRequestV1 {
@@ -170,6 +171,7 @@ fn v8_conversion_of_a_trained_checkpoint_preserves_outputs_and_trains() {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     // A FlatV8 source refuses the V4 parent checkpoint and a missing one.
     assert!(initialize(&ExpandedModelSourceV1 {

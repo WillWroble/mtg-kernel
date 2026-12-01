@@ -334,6 +334,11 @@ pub struct FrozenPlayPolicyV1 {
     /// is: every V4 forward reads the tensor as an entities graph. None unless
     /// `install_entities_model_v1` sets it; forks keep it.
     e_model: Option<std::sync::Arc<crate::entities_net_v1::EntitiesNetV1>>,
+    /// MageZero's entity net on XMage graphs (`x_learner_v1`), on its GPU
+    /// server, on a plain FlatV4 policy shell: this policy then decides only
+    /// through `select_xgraph_v1`. None unless `install_xgraph_model_v1`
+    /// sets it; forks keep it.
+    x_model: Option<std::sync::Arc<crate::expanded_deck_training_v1::x_learner_v1::XModelV1>>,
 }
 
 /// An installed no-state-digest / no-digests input contract (`no_state_digest_v1`).
@@ -667,6 +672,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -726,6 +732,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -826,6 +833,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -902,6 +910,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -978,6 +987,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1066,6 +1076,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1259,6 +1270,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: false,
             w_model: None,
             e_model: None,
+            x_model: None,
             training_math: TrainingMathV1::PlatformLibm,
             inference_cache: None,
             inference_key: Vec::new(),
@@ -1358,6 +1370,7 @@ impl FrozenPlayPolicyV1 {
             s_state_digest_off: self.s_state_digest_off,
             w_model: self.w_model.clone(),
             e_model: self.e_model.clone(),
+            x_model: self.x_model.clone(),
             training_math: self.training_math,
             inference_cache: self.inference_cache.clone(),
             inference_key: Vec::new(),
@@ -1677,6 +1690,18 @@ impl FrozenPlayPolicyV1 {
     }
 
     pub fn actual_model_identity_v1(&self) -> PlayModelIdentityV1 {
+        if let Some(x_model) = &self.x_model {
+            let architecture = crate::expanded_deck_training_v1::x_learner_v1::X_ARCHITECTURE_V1;
+            return PlayModelIdentityV1 {
+                schema: "mtg-kernel-actual-play-model/v1".into(),
+                weights_sha256: x_model.state_v1().to_owned(),
+                model_parameter_sha256: format!("{:x}", Sha256::digest(architecture.as_bytes())),
+                embedding_table_sha256: x_model.state_v1().to_owned(),
+                feature_contract_digest: self.model_feature_contract_digest_v1().to_owned(),
+                feature_encoding_digest: self.identity.feature_encoding_digest_v1().to_owned(),
+                card_db_hash: self.identity.destination_card_db_hash_v1().to_owned(),
+            };
+        }
         if let Some(e_model) = &self.e_model {
             let weights = format!("{:x}", Sha256::digest(
                 e_model.values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
@@ -2947,6 +2972,10 @@ impl FrozenPlayPolicyV1 {
 
     fn score_owned(&mut self) -> Result<FrozenPlayDecisionScoresV1, String> {
         use crate::inference_cache_v1::ForwardPathV1;
+        require(
+            self.x_model.is_none(),
+            "an x-graph policy decides only through select_xgraph_v1",
+        )?;
         if self.e_model.is_some() {
             return self.score_owned_e_v1();
         }
@@ -3325,6 +3354,57 @@ impl FrozenPlayPolicyV1 {
         self.e_model = Some(model);
         self.row_cache = Default::default();
         Ok(())
+    }
+
+    /// Installs the x-graph net on a plain FlatV4 policy, before any
+    /// prediction cache or probe is attached.
+    pub(crate) fn install_xgraph_model_v1(
+        &mut self,
+        model: std::sync::Arc<crate::expanded_deck_training_v1::x_learner_v1::XModelV1>,
+    ) -> Result<(), String> {
+        require(
+            self.fresh_successor
+                .as_ref()
+                .is_some_and(|fresh| !fresh.flat_v7 && !fresh.flat_v8)
+                && self.input_contract.is_none()
+                && self.no_digest_check.is_none()
+                && self.inference_cache.is_none()
+                && self.inference_probe.is_none()
+                && self.s_model.is_none()
+                && self.w_model.is_none()
+                && self.e_model.is_none()
+                && self.x_model.is_none(),
+            "the x-graph net installs once, alone, on a plain FlatV4 policy without a cache",
+        )?;
+        self.x_model = Some(model);
+        Ok(())
+    }
+
+    /// With the x-graph net installed, the session's decision as MageZero's
+    /// XMage graph, scored on the GPU server (batched with the other
+    /// collection threads' decisions) and drawn by this policy's sampler
+    /// from the acting seat's stream, as every policy's draw is: the draw,
+    /// the scores (in the session's candidate order) and the graph. None
+    /// without it.
+    pub(crate) fn select_xgraph_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<
+        Option<(u32, FrozenPlayDecisionScoresV1, crate::expanded_deck_training_v1::x_learner_v1::XGraphRowV1)>,
+        String,
+    > {
+        let Some(model) = self.x_model.clone() else {
+            return Ok(None);
+        };
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            return Err("cannot collect a terminal decision".into());
+        };
+        let graph = crate::expanded_deck_training_v1::x_learner_v1::XGraphRowV1::of_v1(
+            &session.xmage_graph_v1(false).ok_or("no decision to encode")?,
+        );
+        let (logits, value) = model.score_v1(&graph)?;
+        let selected = self.sample_scores(&logits, decision.acting_player, decision.legal_action_count)?;
+        Ok(Some((selected, FrozenPlayDecisionScoresV1 { logits, value }, graph)))
     }
 
     fn score_owned_w_v1(&mut self) -> Result<FrozenPlayDecisionScoresV1, String> {
