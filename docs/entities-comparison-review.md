@@ -316,3 +316,11 @@ I ran the real switch function with a stub initializer in a temporary root. Requ
 ### Open · Medium · GPU parity can check the wrong recipe on resume
 
 After a capped switch, an invocation that omits ENTITIES_RECIPE keeps the capped source in the manifest. When a stored game exists, the parity command independently defaults to plain p2 and can pass without exercising the capped forward used by the run. Read the parity configuration from the active pinned container. Check a capped run resumed without an environment override and assert that its parity fixture has logit cap 10 and zero leaf dropout. [Source selection](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L157-L163) · [Parity invocation](https://github.com/WillWroble/mtg-kernel/blob/386941356b/scripts/experiments/entities_compare_v1.sh#L175-L184)
+
+## Follow-up review through `11c43c591d0d22198dc2ace716410b08827f055d`
+
+### Open · Medium · Scoring invalidates the collection’s trajectory hashes
+
+The collector records each trajectory’s path and SHA-256 in `collection.json`. Scoring now overwrites that path before it checks the seat’s episode IDs. In a temporary game fixture, `compacted()` preserved the scoring fields across two reads, but the first read changed the file’s SHA-256. A reader verifying the original receipt will reject the game, and a panel rejected for missing IDs has already lost its detailed rows. [Collector receipt](https://github.com/WillWroble/mtg-kernel/blob/11c43c591/mtg-kernel/src/expanded_deck_training_v1/phase1_parallel_collection.rs#L394-L410) · [Compaction and validation](https://github.com/WillWroble/mtg-kernel/blob/11c43c591/python/tools/entities_compare_v1.py#L217-L238)
+
+Validate the panel and its pins first. If disk use requires pruning, publish a separate compact scoring artifact with its own hashes before retiring the full collection. Test that a resumed evaluation reproduces the scores, every active receipt verifies, and a rejected panel retains its original files.
