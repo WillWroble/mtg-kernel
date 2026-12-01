@@ -35,6 +35,14 @@ use crate::rl::{ActionSemanticV1, CorePolicyActionCandidateV1};
 use crate::state::{GameState, StackItem, StackItemKind, Step, Target, Zone};
 use crate::surface::{SurfaceAction, SurfaceDecision};
 
+/// A literal feature string with its hash, computed once per call site.
+macro_rules! lit {
+    ($s:literal) => {{
+        static FEAT: std::sync::LazyLock<Feat> = std::sync::LazyLock::new(|| Feat::of($s));
+        (*FEAT, $s)
+    }};
+}
+
 // ---------------------------------------------------------------- hashing ---
 
 const GLOBAL_SEED: u64 = 0x9E37_79B1_85EB_CA87;
@@ -167,96 +175,213 @@ impl NodeType {
             NodeType::Ability => "ABILITY",
         }
     }
+
+    fn feat(self) -> Feat {
+        match self {
+            NodeType::Player => lit!("PLAYER").0,
+            NodeType::Zone => lit!("ZONE").0,
+            NodeType::StackObject => lit!("STACK_OBJECT").0,
+            NodeType::Permanent => lit!("PERMANENT").0,
+            NodeType::Card => lit!("CARD").0,
+            NodeType::Ability => lit!("ABILITY").0,
+        }
+    }
 }
 
+/// A feature string hashed once: its id and its leaf key (`stringToUUID`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Feat {
+    id: i32,
+    key: JavaUuid,
+}
+
+impl Feat {
+    fn of(s: &str) -> Self {
+        let h = hash64(s);
+        Feat {
+            id: index_for(h),
+            key: JavaUuid {
+                msb: h as i64,
+                lsb: mix64(h) as i64,
+            },
+        }
+    }
+}
+
+/// `stringToUUID` of formatted text, through a reused buffer.
+fn key_fmt(args: std::fmt::Arguments<'_>) -> JavaUuid {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    SCRATCH.with(|scratch| {
+        let mut s = scratch.borrow_mut();
+        s.clear();
+        let _ = s.write_fmt(args);
+        JavaUuid::of(&s)
+    })
+}
+
+/// The id of an edge label; the frequent ones are hashed once.
+fn label_id(edge: &str) -> i32 {
+    match edge {
+        "NONE" => lit!("NONE").0.id,
+        "name" => lit!("name").0.id,
+        "static" => lit!("static").0.id,
+        other => feature_id(other),
+    }
+}
+
+/// A `HashMap` hasher for keys that are already uniform hashes.
+#[derive(Default)]
+struct UuidHasher(u64);
+
+impl std::hash::Hasher for UuidHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0 = (self.0.rotate_left(29) ^ v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type UuidMap<V> = HashMap<JavaUuid, V, std::hash::BuildHasherDefault<UuidHasher>>;
+
 struct Node {
+    key: JavaUuid,
     id: i32,
     value: i32,
-    /// `HashMap<UUID, String>` in Java: one label per child, later puts win.
-    children: Vec<(JavaUuid, String)>,
-    name: Option<String>,
+    /// `HashMap<UUID, String>` in Java: one label per child (node index,
+    /// label id), later puts win.
+    children: Vec<(u32, i32)>,
 }
 
 /// `FeatureGraph` plus `StateEncoder`'s `addNode` / `addFeature`.
 struct Builder {
-    nodes: HashMap<JavaUuid, Node>,
-    debug: bool,
+    index: UuidMap<u32>,
+    nodes: Vec<Node>,
+    /// Debug only: each node's Java `Node.name`, each label id's text.
+    names: Option<(Vec<String>, HashMap<i32, String>)>,
+    /// The last parent looked up (most edges share it with the one before).
+    last_parent: Option<(JavaUuid, u32)>,
 }
 
 impl Builder {
     fn new(debug: bool) -> Self {
-        let mut nodes = HashMap::new();
+        let mut g = Builder {
+            index: UuidMap::default(),
+            nodes: Vec::with_capacity(1024),
+            names: debug.then(|| (Vec::new(), HashMap::new())),
+            last_parent: None,
+        };
         // `new Node("root", 0, 0)`: id 0, which dataset.TYPE_IDS maps to ROOT.
-        nodes.insert(
-            game_root_id(),
-            Node {
-                id: 0,
-                value: 0,
-                children: Vec::new(),
-                name: debug.then(|| "root".to_string()),
-            },
-        );
-        Builder { nodes, debug }
+        g.insert(game_root_id(), 0, 0, "root");
+        g
     }
 
     fn contains(&self, key: JavaUuid) -> bool {
-        self.nodes.contains_key(&key)
+        self.index.contains_key(&key)
     }
 
-    fn link(&mut self, parent: JavaUuid, child: JavaUuid, edge: &str) {
-        // Java logs a missing parent and drops the edge.
-        if let Some(parent) = self.nodes.get_mut(&parent) {
-            if let Some(slot) = parent.children.iter_mut().find(|(k, _)| *k == child) {
-                slot.1 = edge.to_string();
-            } else {
-                parent.children.push((child, edge.to_string()));
-            }
+    fn insert(&mut self, key: JavaUuid, id: i32, value: i32, name: &str) -> u32 {
+        let i = self.nodes.len() as u32;
+        self.index.insert(key, i);
+        self.nodes.push(Node {
+            key,
+            id,
+            value,
+            children: Vec::new(),
+        });
+        if let Some((names, _)) = &mut self.names {
+            names.push(name.to_string());
+        }
+        i
+    }
+
+    fn link(&mut self, parent: JavaUuid, child: u32, edge: &str) {
+        let parent = match self.last_parent {
+            Some((key, i)) if key == parent => i,
+            _ => match self.index.get(&parent) {
+                Some(&i) => {
+                    self.last_parent = Some((parent, i));
+                    i
+                }
+                // Java logs a missing parent and drops the edge.
+                None => return,
+            },
+        };
+        let label = label_id(edge);
+        if let Some((_, labels)) = &mut self.names {
+            labels.entry(label).or_insert_with(|| edge.to_string());
+        }
+        let children = &mut self.nodes[parent as usize].children;
+        if let Some(slot) = children.iter_mut().find(|(c, _)| *c == child) {
+            slot.1 = label;
+        } else {
+            children.push((child, label));
         }
     }
 
-    /// `addFeature(name, id, parentId, edge)`: true iff the node is new.
-    fn feature_key(&mut self, name: &str, key: JavaUuid, parent: JavaUuid, edge: &str) -> bool {
-        let new = !self.nodes.contains_key(&key);
-        if new {
-            self.nodes.insert(
-                key,
-                Node {
-                    id: feature_id(name),
-                    value: 0,
-                    children: Vec::new(),
-                    name: self.debug.then(|| name.to_string()),
-                },
-            );
-        }
-        self.link(parent, key, edge);
+    /// `addFeature(name, id, parentId, edge)` with the name's id given:
+    /// true iff the node is new.
+    fn feature_id_key(
+        &mut self,
+        name: &str,
+        id: i32,
+        key: JavaUuid,
+        parent: JavaUuid,
+        edge: &str,
+    ) -> bool {
+        let (child, new) = match self.index.get(&key) {
+            Some(&i) => (i, false),
+            None => (self.insert(key, id, 0, name), true),
+        };
+        self.link(parent, child, edge);
         new
+    }
+
+    /// `addFeature(name, parentId, edge)` for a pre-hashed name.
+    fn feat(&mut self, (f, name): (Feat, &str), parent: JavaUuid, edge: &str) {
+        self.feature_id_key(name, f.id, f.key, parent, edge);
     }
 
     /// `addFeature(name, parentId)`.
     fn feature(&mut self, name: &str, parent: JavaUuid) {
-        self.feature_key(name, JavaUuid::of(name), parent, "NONE");
+        self.feat((Feat::of(name), name), parent, "NONE");
     }
 
-    /// `addFeature(name, parentId, edge)`.
-    fn feature_edge(&mut self, name: &str, parent: JavaUuid, edge: &str) {
-        self.feature_key(name, JavaUuid::of(name), parent, edge);
+    /// A pre-hashed leaf: `addFeature` or `addNumericFeature`.
+    fn leaf(&mut self, leaf: &Leaf, parent: JavaUuid, edge: &str) {
+        match leaf.numeric {
+            Some(value) => self.numeric_key(&leaf.text, leaf.id, value, leaf.key, parent),
+            None => {
+                self.feature_id_key(&leaf.text, leaf.id, leaf.key, parent, edge);
+            }
+        }
+    }
+
+    /// `addNumericFeature(name, num, parentId)` with the leaf key given.
+    fn numeric_key(&mut self, name: &str, id: i32, num: i32, key: JavaUuid, parent: JavaUuid) {
+        let child = match self.index.get(&key) {
+            Some(&i) => i,
+            None => self.insert(key, id, num, name),
+        };
+        self.link(parent, child, "NONE");
     }
 
     /// `addNumericFeature(name, num, parentId)`.
     fn numeric(&mut self, name: &str, num: i32, parent: JavaUuid) {
-        let key = JavaUuid::of(&format!("{name}@{num}"));
-        if !self.nodes.contains_key(&key) {
-            self.nodes.insert(
-                key,
-                Node {
-                    id: feature_id(name),
-                    value: num,
-                    children: Vec::new(),
-                    name: self.debug.then(|| name.to_string()),
-                },
-            );
-        }
-        self.link(parent, key, "NONE");
+        let key = key_fmt(format_args!("{name}@{num}"));
+        let id = if self.contains(key) {
+            0
+        } else {
+            feature_id(name)
+        };
+        self.numeric_key(name, id, num, key, parent);
     }
 
     /// `addNode(type, name, id, parentId, edge)`.
@@ -268,10 +393,26 @@ impl Builder {
         parent: JavaUuid,
         edge: &str,
     ) -> bool {
-        if !self.feature_key(ty.name(), key, parent, edge) {
+        if let Some(&i) = self.index.get(&key) {
+            self.link(parent, i, edge);
             return false;
         }
-        self.feature_edge(name, key, "name");
+        self.node_feat(ty, (Feat::of(name), name), key, parent, edge)
+    }
+
+    /// `addNode` with a pre-hashed name; the name is hashed only if new.
+    fn node_feat(
+        &mut self,
+        ty: NodeType,
+        name: (Feat, &str),
+        key: JavaUuid,
+        parent: JavaUuid,
+        edge: &str,
+    ) -> bool {
+        if !self.feature_id_key(ty.name(), ty.feat().id, key, parent, edge) {
+            return false;
+        }
+        self.feat(name, key, "name");
         true
     }
 }
@@ -411,7 +552,9 @@ fn combat_inclusion_v1(
                 });
             }
             let defender = TargetKey::Player(player.opponent());
-            overlay.attacking.extend(selected.iter().map(|&a| (a, defender)));
+            overlay
+                .attacking
+                .extend(selected.iter().map(|&a| (a, defender)));
             overlay.passed.extend_from_slice(answered);
             Some(DecisionInfo {
                 ty: DecisionTypeV1::ChooseTarget,
@@ -450,7 +593,9 @@ fn combat_inclusion_v1(
         PolicyDecisionV5::AttackerTarget { attacker, .. } => {
             let progress = surface.xmage_attack_progress_v1()?;
             for &(id, defender) in &progress.decided {
-                micro.targets.push(defender.map_or(TargetKey::Stop, TargetKey::from));
+                micro
+                    .targets
+                    .push(defender.map_or(TargetKey::Stop, TargetKey::from));
                 overlay.passed.push(id);
                 if let Some(d) = defender {
                     overlay.attacking.push((id, d.into()));
@@ -467,7 +612,9 @@ fn combat_inclusion_v1(
         PolicyDecisionV5::BlockerTarget { blocker, .. } => {
             let progress = surface.xmage_block_progress_v1()?;
             for &(id, attacker) in &progress.decided {
-                micro.targets.push(attacker.map_or(TargetKey::Stop, TargetKey::Object));
+                micro
+                    .targets
+                    .push(attacker.map_or(TargetKey::Stop, TargetKey::Object));
                 overlay.passed.push(id);
                 if let Some(a) = attacker {
                     overlay.blocks.push((id, a));
@@ -486,11 +633,11 @@ fn combat_inclusion_v1(
     }
 }
 
-fn card_name(state: &GameState, id: ObjectId) -> String {
+fn card_name(state: &GameState, id: ObjectId) -> &str {
     state
         .objects
         .try_get(id)
-        .map_or_else(|| "Null".to_string(), |o| o.name.clone())
+        .map_or("Null", |o| o.name.as_str())
 }
 
 /// The substitute for the rules text of the ability an object is using now
@@ -523,7 +670,7 @@ fn rule_sub(state: &GameState, id: ObjectId) -> String {
         .or_else(|| state.stack.iter().rev().find(|i| i.source == id));
     match item {
         Some(item) => stack_rule_sub(state, item),
-        None => name,
+        None => name.to_string(),
     }
 }
 
@@ -957,44 +1104,107 @@ enum AbZone {
     In(Zone),
 }
 
-/// One XMage ability of an object, already reduced to its leaves.
-struct Ab {
+/// A leaf with its id and key hashed once: plain (`addFeature`) or numeric
+/// (`addNumericFeature`, keyed `text@value`).
+struct Leaf {
+    text: Box<str>,
+    id: i32,
     key: JavaUuid,
-    name: String,
-    kind: AbKind,
-    zone: AbZone,
-    /// Spell / play-land abilities (cast from graveyard or exile by permission).
-    hand_cast: bool,
-    mana: Option<(Cost, bool)>,
-    costs: Vec<String>,
-    effects: Vec<String>,
-    leaves: Vec<String>,
-    mana_ability: bool,
-    can_activate: bool,
-    used_already: bool,
+    numeric: Option<i32>,
 }
 
-impl Ab {
-    fn new(key: JavaUuid, name: String, kind: AbKind, zone: AbZone) -> Self {
-        Ab {
-            key,
-            name,
-            kind,
-            zone,
-            hand_cast: false,
-            mana: None,
-            costs: Vec::new(),
-            effects: Vec::new(),
-            leaves: Vec::new(),
-            mana_ability: false,
-            can_activate: false,
-            used_already: false,
+impl Leaf {
+    fn plain(text: &str) -> Self {
+        let f = Feat::of(text);
+        Leaf {
+            text: text.into(),
+            id: f.id,
+            key: f.key,
+            numeric: None,
+        }
+    }
+
+    fn numeric(text: &str, value: i32) -> Self {
+        Leaf {
+            text: text.into(),
+            id: feature_id(text),
+            key: key_fmt(format_args!("{text}@{value}")),
+            numeric: Some(value),
         }
     }
 }
 
+/// What decides an ability's `CanActivate` / `UsedAlready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    None,
+    /// Cast from hand or exile.
+    Spell,
+    /// Flashback / escape, from the graveyard.
+    GraveyardCast,
+    Land,
+    Plot,
+    Mana,
+    Activated(u8),
+    Trigger(usize),
+}
+
+/// One XMage ability of a card definition, reduced to its hashed leaves in
+/// `processAbility` order (mana value and symbols, costs, effects, others).
+struct AbT {
+    /// The object-specific key is `stringToUUID("ability:<object>:<tag>")`,
+    /// or `singleton` for XMage's shared keyword instances.
+    tag: Box<str>,
+    singleton: Option<JavaUuid>,
+    name: Leaf,
+    kind: AbKind,
+    zone: AbZone,
+    /// Spell / play-land abilities (cast from graveyard or exile by permission).
+    hand_cast: bool,
+    leaves: Vec<Leaf>,
+    mana_ability: bool,
+    act: Act,
+}
+
+/// One ability of one object: its template, key and live flags.
+struct AbI<'t> {
+    key: JavaUuid,
+    t: &'t AbT,
+    can_activate: bool,
+    used_already: bool,
+}
+
+/// A card definition's static encoding (per face and object name): the
+/// `processCard` leaves and every ability but the keywords, built once.
+struct CardT {
+    /// The object name the ability names were built with.
+    name: String,
+    def_name: Leaf,
+    /// `PermanentType` (if any), then the printed types.
+    types: Vec<Leaf>,
+    printed_mask: u8,
+    subtypes: Vec<Leaf>,
+    mana_value: Leaf,
+    symbols: Vec<Leaf>,
+    /// Changeling, static rules, casts.
+    head: Vec<AbT>,
+    /// The primary mana ability's colors.
+    mana: Vec<AbT>,
+    /// A chosen color's mana ability, for colors outside `mana`.
+    chosen_mana: Vec<(ManaColor, AbT)>,
+    /// Further mana abilities, activated and triggered abilities.
+    tail: Vec<AbT>,
+}
+
+thread_local! {
+    static TEMPLATES: std::cell::RefCell<HashMap<(u16, u8), std::rc::Rc<CardT>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Off only in tests: every template is rebuilt from the card definition.
+    static TEMPLATE_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn ab_key(id: ObjectId, tag: &str) -> JavaUuid {
-    JavaUuid::of(&format!("ability:{}:{tag}", id.0))
+    key_fmt(format_args!("ability:{}:{tag}", id.0))
 }
 
 /// The ability keys a priority action names.
@@ -1027,7 +1237,349 @@ fn primary_mana_colors(def: &CardDef) -> Vec<ManaColor> {
 }
 
 fn mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
-    ab_key(id, &format!("mana:{}", color_symbol(color)))
+    key_fmt(format_args!(
+        "ability:{}:mana:{}",
+        id.0,
+        color_symbol(color)
+    ))
+}
+
+/// An ability while its template is built: its leaves as text.
+struct AbB {
+    tag: String,
+    name: String,
+    kind: AbKind,
+    zone: AbZone,
+    hand_cast: bool,
+    mana: Option<(Cost, bool)>,
+    costs: Vec<String>,
+    effects: Vec<String>,
+    leaves: Vec<String>,
+    mana_ability: bool,
+    act: Act,
+}
+
+impl AbB {
+    fn new(tag: impl Into<String>, name: String, kind: AbKind, zone: AbZone) -> Self {
+        AbB {
+            tag: tag.into(),
+            name,
+            kind,
+            zone,
+            hand_cast: false,
+            mana: None,
+            costs: Vec::new(),
+            effects: Vec::new(),
+            leaves: Vec::new(),
+            mana_ability: false,
+            act: Act::None,
+        }
+    }
+
+    /// Hashes the leaves, in `processAbility` order.
+    fn done(self) -> AbT {
+        let mut leaves = Vec::new();
+        if let Some((cost, printed)) = &self.mana {
+            leaves.push(Leaf::numeric("ManaValue", mana_value(cost)));
+            leaves.extend(mana_symbols(cost, *printed).iter().map(|s| Leaf::plain(s)));
+        }
+        for text in self.costs.iter().chain(&self.effects).chain(&self.leaves) {
+            leaves.push(Leaf::plain(text));
+        }
+        AbT {
+            tag: self.tag.into(),
+            singleton: None,
+            name: Leaf::plain(&self.name),
+            kind: self.kind,
+            zone: self.zone,
+            hand_cast: self.hand_cast,
+            leaves,
+            mana_ability: self.mana_ability,
+            act: self.act,
+        }
+    }
+}
+
+/// XMage's keyword abilities, in `KEYWORDS` order.
+fn keyword_abilities() -> &'static [AbT] {
+    static TABLE: std::sync::LazyLock<Vec<AbT>> = std::sync::LazyLock::new(|| {
+        KEYWORDS
+            .iter()
+            .map(|&(_, text, singleton)| {
+                let mut ab = AbB::new(text, text.to_string(), AbKind::Static, AbZone::Any).done();
+                ab.singleton = singleton.then(|| JavaUuid::of(&format!("ability:keyword:{text}")));
+                ab
+            })
+            .collect()
+    });
+    &TABLE
+}
+
+/// The current-type leaves, in `CARD_TYPES` order.
+fn card_type_leaves() -> &'static [Leaf] {
+    static TABLE: std::sync::LazyLock<Vec<Leaf>> = std::sync::LazyLock::new(|| {
+        CARD_TYPES
+            .iter()
+            .map(|&t| Leaf::plain(&card_type_name(t)))
+            .collect()
+    });
+    &TABLE
+}
+
+/// A subtype's leaf (XMage's `SubType` constant name).
+fn subtype_leaf(s: Subtype) -> &'static Leaf {
+    static TABLE: std::sync::LazyLock<Vec<Option<Leaf>>> = std::sync::LazyLock::new(|| {
+        (0..=u16::from(u8::MAX) * 4)
+            .map(|id| Subtype::from_stable_id(id).map(|s| Leaf::plain(&subtype_name(s))))
+            .collect()
+    });
+    TABLE
+        .get(usize::from(s.stable_id()))
+        .and_then(Option::as_ref)
+        .expect("subtype ids are below 1021")
+}
+
+/// The static encoding of a card definition shown with `face`, whose
+/// ability names use the object name `name`.
+fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
+    let def = &CARD_DEFS[card_def as usize];
+    let types = def.types_for_face(face);
+    let mut type_leaves = Vec::new();
+    if types.iter().copied().any(is_permanent_type) {
+        type_leaves.push(Leaf::plain("PermanentType"));
+    }
+    type_leaves.extend(types.iter().map(|&t| Leaf::plain(&card_type_name(t))));
+    let mut head = Vec::new();
+    if def.changeling {
+        head.push(AbB::new(
+            "changeling",
+            "Changeling (This card is every creature type.)".into(),
+            AbKind::Static,
+            AbZone::Any,
+        ));
+    }
+    for (field, value) in static_rules(def) {
+        let mut ab = AbB::new(field, field.to_string(), AbKind::Static, AbZone::Any);
+        ab.leaves.push(format!("{field}:{value}"));
+        head.push(ab);
+    }
+
+    // spell / land / alternative casts
+    if def.is_land {
+        let mut ab = AbB::new(
+            "play",
+            format!("Play {}", def.name),
+            AbKind::Activated,
+            AbZone::In(Zone::Hand),
+        );
+        ab.hand_cast = true;
+        ab.act = Act::Land;
+        head.push(ab);
+    } else if def.is_castable() {
+        let mut spell = AbB::new(
+            "spell",
+            format!("Cast {}", def.name),
+            AbKind::Activated,
+            AbZone::In(Zone::Hand),
+        );
+        spell.hand_cast = true;
+        spell.mana = Some((def.cost, true));
+        if let Some(extra) = def.additional_cost {
+            spell.costs.extend(extra.iter().map(cost_text));
+        }
+        if !def.types.iter().copied().any(is_permanent_type) || def.attachment.is_some() {
+            let modes = 1
+                + u8::from(def.mode2.is_some())
+                + u8::from(def.mode3.is_some())
+                + def.additional_modes.len() as u8;
+            for mode in 0..modes {
+                if let Some(spec) = def
+                    .printed_mode_target(mode, false)
+                    .filter(|t| *t != TargetSpec::None)
+                {
+                    spell.effects.push(format!("Target:{spec:?}"));
+                }
+                effect_leaves(def.printed_mode_effect(mode), &mut spell.effects);
+            }
+        }
+        spell.act = Act::Spell;
+        let effects = spell.effects.clone();
+        head.push(spell);
+        for (tag, label, costs) in [
+            (
+                "flashback",
+                "Flashback",
+                def.flashback.as_ref().map(|f| f.cost),
+            ),
+            ("escape", "Escape", def.escape.as_ref().map(|e| e.cost)),
+        ] {
+            let Some(costs) = costs else { continue };
+            let mut ab = AbB::new(
+                tag,
+                format!(
+                    "{label} {}",
+                    costs
+                        .iter()
+                        .map(cost_text_or_mana)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                AbKind::Activated,
+                AbZone::In(Zone::Graveyard),
+            );
+            for c in costs {
+                match c {
+                    CostComponent::Mana(cost) => ab.mana = Some((*cost, false)),
+                    other => ab.costs.push(cost_text(other)),
+                }
+            }
+            ab.effects = effects.clone();
+            ab.act = Act::GraveyardCast;
+            head.push(ab);
+        }
+        if let Some(plot) = def.plot_cost {
+            let mut ab = AbB::new(
+                "plot",
+                format!("Plot {}", mana_symbols(&plot, false).concat()),
+                AbKind::Activated,
+                AbZone::In(Zone::Hand),
+            );
+            ab.mana = Some((plot, false));
+            ab.act = Act::Plot;
+            head.push(ab);
+        }
+    }
+
+    // mana abilities
+    let mana_ability = |color: ManaColor| {
+        let basic = def.mana_ability_def.is_none();
+        let text = if basic {
+            format!("{{T}}: Add {{{}}}.", color_symbol(color))
+        } else {
+            format!("{name}#mana:{}", color_symbol(color))
+        };
+        let mut ab = AbB::new(
+            format!("mana:{}", color_symbol(color)),
+            text,
+            AbKind::Activated,
+            AbZone::In(Zone::Battlefield),
+        );
+        if basic {
+            ab.costs.push("{T}".into());
+        } else if let Some(m) = def.mana_ability_def {
+            ab.leaves.push(format!("{m:?}"));
+        }
+        ab.mana_ability = true;
+        ab.act = Act::Mana;
+        ab.done()
+    };
+    let primary = primary_mana_colors(def);
+    let mana = primary.iter().map(|&c| mana_ability(c)).collect();
+    let chosen_mana = if def.mana_ability_includes_chosen_color {
+        ManaColor::ALL
+            .into_iter()
+            .filter(|c| !primary.contains(c))
+            .map(|c| (c, mana_ability(c)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut tail = Vec::new();
+    for (n, extra) in def.additional_mana_abilities.iter().enumerate() {
+        for &color in extra.colors {
+            let mut ab = AbB::new(
+                format!("mana:{}", color_symbol(color)),
+                format!("{name}#mana{n}:{}", color_symbol(color)),
+                AbKind::Activated,
+                AbZone::In(Zone::Battlefield),
+            );
+            ab.mana = Some((extra.mana_cost, false));
+            ab.leaves.push(format!("{:?}", extra.ability));
+            ab.mana_ability = true;
+            ab.act = Act::Mana;
+            tail.push(ab);
+        }
+    }
+    for extra in def.restricted_mana_abilities {
+        for &color in extra.colors {
+            let mut ab = AbB::new(
+                format!("mana:{}", color_symbol(color)),
+                format!("{name}#restrictedmana:{}", color_symbol(color)),
+                AbKind::Activated,
+                AbZone::In(Zone::Battlefield),
+            );
+            ab.leaves.push(format!("{:?}", extra.restriction));
+            ab.mana_ability = true;
+            ab.act = Act::Mana;
+            tail.push(ab);
+        }
+    }
+
+    // activated abilities
+    for (i, a) in def.activated_abilities.iter().enumerate() {
+        let mut ab = AbB::new(
+            format!("act{i}"),
+            format!("{name}#activated{i}"),
+            AbKind::Activated,
+            AbZone::In(a.activation_zone),
+        );
+        for c in a.cost {
+            match c {
+                CostComponent::Mana(cost) => ab.mana = Some((*cost, false)),
+                other => ab.costs.push(cost_text(other)),
+            }
+        }
+        if a.target_spec != TargetSpec::None {
+            ab.effects.push(format!("Target:{:?}", a.target_spec));
+        }
+        effect_leaves(Some((a.effect)()), &mut ab.effects);
+        if a.sorcery_speed_only {
+            ab.leaves.push("ActivateAsSorcery".into());
+        }
+        ab.act = Act::Activated(i as u8);
+        tail.push(ab);
+    }
+
+    // triggered abilities
+    for (i, t) in crate::trigger::triggers_for(card_def).iter().enumerate() {
+        let mut ab = AbB::new(
+            format!("trig{i}"),
+            format!("{name}#triggered{i}"),
+            AbKind::Triggered,
+            AbZone::In(t.home_zone),
+        );
+        ab.leaves.push(format!("{:?}", t.condition));
+        effect_leaves(Some((t.effect)()), &mut ab.effects);
+        ab.act = Act::Trigger(i);
+        tail.push(ab);
+    }
+
+    let mana_value = Leaf::numeric("ManaValue", i32::from(def.mana_value));
+    let symbols = if def.is_land {
+        Vec::new()
+    } else {
+        mana_symbols(&def.cost, true)
+            .iter()
+            .map(|s| Leaf::plain(s))
+            .collect()
+    };
+    CardT {
+        name: name.to_string(),
+        def_name: Leaf::plain(def.name),
+        types: type_leaves,
+        printed_mask: crate::card_def::mana_colors_mask(def.colors_for_face(face)),
+        subtypes: def
+            .subtypes_for_face(face)
+            .iter()
+            .map(|&s| Leaf::plain(&subtype_name(s)))
+            .collect(),
+        mana_value,
+        symbols,
+        head: head.into_iter().map(AbB::done).collect(),
+        mana,
+        chosen_mana,
+        tail: tail.into_iter().map(AbB::done).collect(),
+    }
 }
 
 /// What each player could activate right now (`canActivate`), from the
@@ -1175,13 +1727,13 @@ struct Enc<'a> {
 }
 
 fn object_key(id: ObjectId) -> JavaUuid {
-    JavaUuid::of(&format!("object:{}", id.0))
+    key_fmt(format_args!("object:{}", id.0))
 }
 fn player_key(p: PlayerId) -> JavaUuid {
-    JavaUuid::of(&format!("player:{}", p.0))
+    key_fmt(format_args!("player:{}", p.0))
 }
 fn stack_key(id: StackItemId) -> JavaUuid {
-    JavaUuid::of(&format!("stack:{}", id.0))
+    key_fmt(format_args!("stack:{}", id.0))
 }
 fn player_name(p: PlayerId) -> &'static str {
     if p == PlayerId::P0 {
@@ -1204,375 +1756,199 @@ impl<'a> Enc<'a> {
         &CARD_DEFS[self.s.objects.get(id).card_def as usize]
     }
 
-    /// Every XMage ability of an object, with zone and `canActivate`.
-    fn abilities(&self, id: ObjectId) -> Vec<Ab> {
+    /// The cached static encoding of an object's definition, face and name.
+    fn template(&self, id: ObjectId) -> std::rc::Rc<CardT> {
+        let o = self.s.objects.get(id);
+        let key = (o.card_def, o.v4.face_index);
+        let cached = TEMPLATE_CACHE.with(|on| on.get());
+        if cached {
+            let hit = TEMPLATES.with(|t| t.borrow().get(&key).cloned());
+            if let Some(t) = hit.filter(|t| t.name == o.name) {
+                return t;
+            }
+        }
+        let t = std::rc::Rc::new(card_template(o.card_def, o.v4.face_index, &o.name));
+        if cached {
+            TEMPLATES.with(|map| map.borrow_mut().insert(key, t.clone()));
+        }
+        t
+    }
+
+    /// Every XMage ability of an object, with its key and live flags.
+    fn abilities<'t>(&self, id: ObjectId, t: &'t CardT) -> Vec<AbI<'t>> {
         let s = self.s;
         let o = s.objects.get(id);
         let def = self.def(id);
-        let name = &o.name;
         let controller = if o.zone == Zone::Battlefield || o.zone == Zone::Stack {
             o.controller
         } else {
             o.owner
         };
         let can = &self.can[controller.index()];
-        let mut out = Vec::new();
-
-        // keywords
         let keywords = if o.zone == Zone::Battlefield {
             engine::effective_keywords(s, id, Keywords(KEYWORDS.iter().fold(0, |m, k| m | k.0 .0)))
         } else {
             def.keywords_for_face(o.v4.face_index)
         };
-        for (bit, text, singleton) in KEYWORDS {
-            if keywords.has(bit) {
-                let key = if singleton {
-                    JavaUuid::of(&format!("ability:keyword:{text}"))
-                } else {
-                    ab_key(id, text)
-                };
-                out.push(Ab::new(key, text.to_string(), AbKind::Static, AbZone::Any));
-            }
-        }
-        if def.changeling {
-            out.push(Ab::new(
-                ab_key(id, "changeling"),
-                "Changeling (This card is every creature type.)".into(),
-                AbKind::Static,
-                AbZone::Any,
-            ));
-        }
-        for (field, value) in static_rules(def) {
-            let mut ab = Ab::new(
-                ab_key(id, field),
-                field.to_string(),
-                AbKind::Static,
-                AbZone::Any,
-            );
-            ab.leaves.push(format!("{field}:{value}"));
-            out.push(ab);
-        }
-
-        // spell / land / alternative casts
-        let cast_from = |ab: &mut Ab| ab.can_activate = can.castable.contains(&id);
-        if def.is_land {
-            let mut ab = Ab::new(
-                ab_key(id, "play"),
-                format!("Play {}", def.name),
-                AbKind::Activated,
-                AbZone::In(Zone::Hand),
-            );
-            ab.hand_cast = true;
-            ab.can_activate = can.lands.contains(&id);
-            out.push(ab);
-        } else if def.is_castable() {
-            let mut spell = Ab::new(
-                ab_key(id, "spell"),
-                format!("Cast {}", def.name),
-                AbKind::Activated,
-                AbZone::In(Zone::Hand),
-            );
-            spell.hand_cast = true;
-            spell.mana = Some((def.cost, true));
-            if let Some(extra) = def.additional_cost {
-                spell.costs.extend(extra.iter().map(cost_text));
-            }
-            if !def.types.iter().copied().any(is_permanent_type) || def.attachment.is_some() {
-                let modes = 1
-                    + u8::from(def.mode2.is_some())
-                    + u8::from(def.mode3.is_some())
-                    + def.additional_modes.len() as u8;
-                for mode in 0..modes {
-                    if let Some(spec) = def
-                        .printed_mode_target(mode, false)
-                        .filter(|t| *t != TargetSpec::None)
-                    {
-                        spell.effects.push(format!("Target:{spec:?}"));
-                    }
-                    effect_leaves(def.printed_mode_effect(mode), &mut spell.effects);
-                }
-            }
-            let effects = spell.effects.clone();
-            if o.zone != Zone::Graveyard {
-                cast_from(&mut spell);
-            }
-            out.push(spell);
-            if let Some(flashback) = &def.flashback {
-                let mut ab = Ab::new(
-                    ab_key(id, "flashback"),
-                    format!(
-                        "Flashback {}",
-                        flashback
-                            .cost
-                            .iter()
-                            .map(cost_text_or_mana)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Graveyard),
-                );
-                split_costs(flashback.cost, &mut ab);
-                ab.effects = effects.clone();
-                if o.zone == Zone::Graveyard {
-                    cast_from(&mut ab);
-                }
-                out.push(ab);
-            }
-            if let Some(escape) = &def.escape {
-                let mut ab = Ab::new(
-                    ab_key(id, "escape"),
-                    format!(
-                        "Escape {}",
-                        escape
-                            .cost
-                            .iter()
-                            .map(cost_text_or_mana)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Graveyard),
-                );
-                split_costs(escape.cost, &mut ab);
-                ab.effects = effects;
-                if o.zone == Zone::Graveyard {
-                    cast_from(&mut ab);
-                }
-                out.push(ab);
-            }
-            if let Some(plot) = def.plot_cost {
-                let mut ab = Ab::new(
-                    ab_key(id, "plot"),
-                    format!("Plot {}", mana_symbols(&plot, false).concat()),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Hand),
-                );
-                ab.mana = Some((plot, false));
-                ab.can_activate = can.plots.contains(&id);
-                out.push(ab);
-            }
-        }
-
-        // mana abilities
-        let mana_up = can.mana.contains(&id);
-        let mut colors = primary_mana_colors(def);
-        if def.mana_ability_includes_chosen_color {
-            if let Some(chosen) = o.v4.chosen_color.filter(|c| !colors.contains(c)) {
-                colors.push(chosen);
-            }
-        }
-        for color in colors {
-            let basic = def.mana_ability_def.is_none();
-            let text = if basic {
-                format!("{{T}}: Add {{{}}}.", color_symbol(color))
-            } else {
-                format!("{name}#mana:{}", color_symbol(color))
-            };
-            let mut ab = Ab::new(
-                mana_key(id, color),
-                text,
-                AbKind::Activated,
-                AbZone::In(Zone::Battlefield),
-            );
-            if basic {
-                ab.costs.push("{T}".into());
-            } else if let Some(m) = def.mana_ability_def {
-                ab.leaves.push(format!("{m:?}"));
-            }
-            ab.mana_ability = true;
-            ab.can_activate = mana_up;
-            out.push(ab);
-        }
-        for (n, extra) in def.additional_mana_abilities.iter().enumerate() {
-            for &color in extra.colors {
-                let mut ab = Ab::new(
-                    mana_key(id, color),
-                    format!("{name}#mana{n}:{}", color_symbol(color)),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Battlefield),
-                );
-                ab.mana = Some((extra.mana_cost, false));
-                ab.leaves.push(format!("{:?}", extra.ability));
-                ab.mana_ability = true;
-                ab.can_activate = mana_up;
-                out.push(ab);
-            }
-        }
-        for extra in def.restricted_mana_abilities {
-            for &color in extra.colors {
-                let mut ab = Ab::new(
-                    mana_key(id, color),
-                    format!("{name}#restrictedmana:{}", color_symbol(color)),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Battlefield),
-                );
-                ab.leaves.push(format!("{:?}", extra.restriction));
-                ab.mana_ability = true;
-                ab.can_activate = mana_up;
-                out.push(ab);
-            }
-        }
-
-        // activated abilities
-        for (i, a) in def.activated_abilities.iter().enumerate() {
-            let mut ab = Ab::new(
-                ab_key(id, &format!("act{i}")),
-                format!("{name}#activated{i}"),
-                AbKind::Activated,
-                AbZone::In(a.activation_zone),
-            );
-            split_costs(a.cost, &mut ab);
-            if a.target_spec != TargetSpec::None {
-                ab.effects.push(format!("Target:{:?}", a.target_spec));
-            }
-            effect_leaves(Some((a.effect)()), &mut ab.effects);
-            if a.sorcery_speed_only {
-                ab.leaves.push("ActivateAsSorcery".into());
-            }
-            ab.can_activate = can.activated.contains(&(id, i as u8));
-            out.push(ab);
-        }
-
-        // triggered abilities
         let turn = s.turn_key_v1();
-        for (i, t) in crate::trigger::triggers_for(o.card_def).iter().enumerate() {
-            let mut ab = Ab::new(
-                ab_key(id, &format!("trig{i}")),
-                format!("{name}#triggered{i}"),
-                AbKind::Triggered,
-                AbZone::In(t.home_zone),
-            );
-            ab.leaves.push(format!("{:?}", t.condition));
-            effect_leaves(Some((t.effect)()), &mut ab.effects);
-            ab.used_already = s.trigger_uses_v1.as_ref().is_some_and(|uses| {
-                uses.iter().any(|u| {
-                    u.source.object == id
-                        && u.source.zone_change_count == o.zone_change_count
-                        && usize::from(u.ability_index) == i
-                        && u.turn == turn
-                        && u.uses > 0
-                })
-            });
-            out.push(ab);
+        let instance = |ab: &'t AbT| AbI {
+            key: ab.singleton.unwrap_or_else(|| ab_key(id, &ab.tag)),
+            t: ab,
+            can_activate: match ab.act {
+                Act::Spell => o.zone != Zone::Graveyard && can.castable.contains(&id),
+                Act::GraveyardCast => o.zone == Zone::Graveyard && can.castable.contains(&id),
+                Act::Land => can.lands.contains(&id),
+                Act::Plot => can.plots.contains(&id),
+                Act::Mana => can.mana.contains(&id),
+                Act::Activated(i) => can.activated.contains(&(id, i)),
+                Act::None | Act::Trigger(_) => false,
+            },
+            used_already: match ab.act {
+                Act::Trigger(i) => s.trigger_uses_v1.as_ref().is_some_and(|uses| {
+                    uses.iter().any(|u| {
+                        u.source.object == id
+                            && u.source.zone_change_count == o.zone_change_count
+                            && usize::from(u.ability_index) == i
+                            && u.turn == turn
+                            && u.uses > 0
+                    })
+                }),
+                _ => false,
+            },
+        };
+        let mut out: Vec<AbI<'t>> = keyword_abilities()
+            .iter()
+            .zip(KEYWORDS)
+            .filter(|(_, (bit, _, _))| keywords.has(*bit))
+            .map(|(ab, _)| instance(ab))
+            .collect();
+        out.extend(t.head.iter().map(instance));
+        out.extend(t.mana.iter().map(instance));
+        if def.mana_ability_includes_chosen_color {
+            if let Some(chosen) = o.v4.chosen_color {
+                out.extend(
+                    t.chosen_mana
+                        .iter()
+                        .filter(|(c, _)| *c == chosen)
+                        .map(|(_, ab)| instance(ab)),
+                );
+            }
         }
+        out.extend(t.tail.iter().map(instance));
         out
     }
 
     /// `processAbility` / `processActivatedAbility` / `processTriggeredAbility`.
-    fn process_ability(&mut self, ab: &Ab) {
+    fn process_ability(&mut self, ab: &AbI<'_>) {
         let k = ab.key;
-        if let Some((cost, printed)) = &ab.mana {
-            self.g.numeric("ManaValue", mana_value(cost), k);
-            for symbol in mana_symbols(cost, *printed) {
-                self.g.feature(&symbol, k);
-            }
+        for leaf in &ab.t.leaves {
+            self.g.leaf(leaf, k, "NONE");
         }
-        for cost in &ab.costs {
-            self.g.feature(cost, k);
-        }
-        for effect in &ab.effects {
-            self.g.feature(effect, k);
-        }
-        for leaf in &ab.leaves {
-            self.g.feature(leaf, k);
-        }
-        match ab.kind {
+        match ab.t.kind {
             AbKind::Activated => {
-                if ab.mana_ability {
-                    self.g.feature("ManaAbility", k);
+                if ab.t.mana_ability {
+                    self.g.feat(lit!("ManaAbility"), k, "NONE");
                 }
                 if ab.can_activate {
-                    self.g.feature("CanActivate", k);
+                    self.g.feat(lit!("CanActivate"), k, "NONE");
                 }
             }
             AbKind::Triggered => {
                 if ab.used_already {
-                    self.g.feature("UsedAlready", k);
+                    self.g.feat(lit!("UsedAlready"), k, "NONE");
                 }
             }
             AbKind::Static => {}
         }
     }
 
-    fn add_ability(&mut self, ab: &Ab, parent: JavaUuid) {
-        self.g
-            .node(NodeType::Ability, &ab.name, ab.key, parent, "NONE");
+    /// `addNode(ABILITY, …)`: true iff new.
+    fn ability_node(&mut self, ab: &AbI<'_>, parent: JavaUuid) -> bool {
+        let name = &ab.t.name;
+        self.g.node_feat(
+            NodeType::Ability,
+            (
+                Feat {
+                    id: name.id,
+                    key: name.key,
+                },
+                &name.text,
+            ),
+            ab.key,
+            parent,
+            "NONE",
+        )
+    }
+
+    fn add_ability(&mut self, ab: &AbI<'_>, parent: JavaUuid) {
+        self.ability_node(ab, parent);
         self.process_ability(ab);
     }
 
     /// `processCard`: the card's own (printed) characteristics.
     fn process_card(&mut self, id: ObjectId, parent: JavaUuid) {
+        let t = self.template(id);
         let o = self.s.objects.get(id);
-        let def = self.def(id);
-        let face = o.v4.face_index;
         for (counter, n) in counters(&o.counters) {
             if n != 0 {
                 self.g.numeric(counter, n, parent);
             }
         }
-        let types = def.types_for_face(face);
-        if types.iter().copied().any(is_permanent_type) {
-            self.g.feature_edge("PermanentType", parent, "static");
-        }
-        for &t in types {
-            self.g.feature_edge(&card_type_name(t), parent, "static");
+        for leaf in &t.types {
+            self.g.leaf(leaf, parent, "static");
         }
         let mask = if o.zone == Zone::Battlefield {
             o.v4.effective_color_mask
         } else {
-            crate::card_def::mana_colors_mask(def.colors_for_face(face))
+            t.printed_mask
         };
         self.colors(mask, parent, "NONE");
-        for &st in def.subtypes_for_face(face) {
-            self.g.feature_edge(&subtype_name(st), parent, "static");
+        for leaf in &t.subtypes {
+            self.g.leaf(leaf, parent, "static");
         }
-        let cost = if def.is_land { None } else { Some(def.cost) };
-        self.g
-            .numeric("ManaValue", i32::from(def.mana_value), parent);
-        if let Some(cost) = cost {
-            for symbol in mana_symbols(&cost, true) {
-                self.g.feature(&symbol, parent);
-            }
+        self.g.leaf(&t.mana_value, parent, "NONE");
+        for leaf in &t.symbols {
+            self.g.leaf(leaf, parent, "NONE");
         }
     }
 
     fn colors(&mut self, mask: u8, parent: JavaUuid, edge: &str) {
         let has = |c: ManaColor| mask & crate::card_def::mana_color_mask(c) != 0;
         let named = [
-            (ManaColor::R, "RedCard"),
-            (ManaColor::W, "WhiteCard"),
-            (ManaColor::B, "BlackCard"),
-            (ManaColor::G, "GreenCard"),
-            (ManaColor::U, "BlueCard"),
+            (ManaColor::R, lit!("RedCard")),
+            (ManaColor::W, lit!("WhiteCard")),
+            (ManaColor::B, lit!("BlackCard")),
+            (ManaColor::G, lit!("GreenCard")),
+            (ManaColor::U, lit!("BlueCard")),
         ];
         let mut count = 0;
         for (c, leaf) in named {
             if has(c) {
                 count += 1;
-                self.g.feature_edge(leaf, parent, edge);
+                self.g.feat(leaf, parent, edge);
             }
         }
         if count == 0 {
-            self.g.feature_edge("ColorlessCard", parent, edge);
+            self.g.feat(lit!("ColorlessCard"), parent, edge);
         }
         if count > 1 {
-            self.g.feature_edge("MultiColored", parent, edge);
+            self.g.feat(lit!("MultiColored"), parent, edge);
         }
     }
 
     /// `processCardInZone`.
     fn process_card_in_zone(&mut self, id: ObjectId, zone: Zone, parent: JavaUuid) {
         self.process_card(id, parent);
-        let abilities = self.abilities(id);
-        let here = |ab: &Ab| ab.zone == AbZone::Any || ab.zone == AbZone::In(zone);
+        let t = self.template(id);
+        let abilities = self.abilities(id, &t);
+        let here = |ab: &AbI<'_>| ab.t.zone == AbZone::Any || ab.t.zone == AbZone::In(zone);
         for kind in [AbKind::Static, AbKind::Activated, AbKind::Triggered] {
-            for ab in abilities.iter().filter(|ab| ab.kind == kind && here(ab)) {
+            for ab in abilities.iter().filter(|ab| ab.t.kind == kind && here(ab)) {
                 self.add_ability(ab, parent);
             }
         }
         if matches!(zone, Zone::Graveyard | Zone::Exile) {
-            for ab in abilities.iter().filter(|ab| ab.hand_cast) {
+            for ab in abilities.iter().filter(|ab| ab.t.hand_cast) {
                 self.add_ability(ab, parent);
             }
         }
@@ -1584,25 +1960,27 @@ impl<'a> Enc<'a> {
         let o = s.objects.get(id);
         let def = self.def(id);
         self.process_card_in_zone(id, Zone::Battlefield, parent);
-        self.g.feature_edge(def.name, parent, "static");
+        let t = self.template(id);
+        self.g.leaf(&t.def_name, parent, "static");
         if o.tapped {
-            self.g.feature("Tapped", parent);
+            self.g.feat(lit!("Tapped"), parent, "NONE");
         }
-        for t in CARD_TYPES {
-            if engine::object_has_type(s, id, t) {
-                self.g.feature(&card_type_name(t), parent);
+        for (i, card_type) in CARD_TYPES.into_iter().enumerate() {
+            if engine::object_has_type(s, id, card_type) {
+                self.g.leaf(&card_type_leaves()[i], parent, "NONE");
             }
         }
-        let subtypes: Vec<Subtype> = if def.changeling {
-            def.subtypes_for_face(o.v4.face_index).to_vec()
+        if def.changeling {
+            for &st in def.subtypes_for_face(o.v4.face_index) {
+                self.g.leaf(subtype_leaf(st), parent, "NONE");
+            }
         } else {
-            engine::effective_subtype_ids(s, id)
+            for st in engine::effective_subtype_ids(s, id)
                 .into_iter()
                 .filter_map(Subtype::from_stable_id)
-                .collect()
-        };
-        for st in subtypes {
-            self.g.feature(&subtype_name(st), parent);
+            {
+                self.g.leaf(subtype_leaf(st), parent, "NONE");
+            }
         }
         self.colors(
             crate::card_def::mana_colors_mask(def.colors),
@@ -1610,11 +1988,8 @@ impl<'a> Enc<'a> {
             "static",
         );
         // every ability of the permanent (the zone's ones are already there)
-        for ab in self.abilities(id) {
-            if self
-                .g
-                .node(NodeType::Ability, &ab.name, ab.key, parent, "NONE")
-            {
+        for ab in self.abilities(id, &t) {
+            if self.ability_node(&ab, parent) {
                 self.process_ability(&ab);
             }
         }
@@ -1653,20 +2028,25 @@ impl<'a> Enc<'a> {
         }
         if engine::object_has_type(s, id, CardType::Creature) {
             if o.summoning_sick {
-                self.g.feature("SummoningSick", parent);
+                self.g.feat(lit!("SummoningSick"), parent, "NONE");
             }
             if engine::can_attack(s, id) {
-                self.g.feature("CanAttack", parent);
+                self.g.feat(lit!("CanAttack"), parent, "NONE");
             }
             if !o.tapped {
-                self.g.feature("CanBlock", parent);
+                self.g.feat(lit!("CanBlock"), parent, "NONE");
             }
             if self.overlay.passed.contains(&id) {
-                self.g.feature("PassedInCombat", parent);
+                self.g.feat(lit!("PassedInCombat"), parent, "NONE");
             }
-            let declaring = self.overlay.attacking.iter().find(|(a, _)| *a == id).map(|&(_, d)| d);
+            let declaring = self
+                .overlay
+                .attacking
+                .iter()
+                .find(|(a, _)| *a == id)
+                .map(|&(_, d)| d);
             if s.engine.combat.attackers.contains(&id) || declaring.is_some() {
-                self.g.feature("Attacking", parent);
+                self.g.feat(lit!("Attacking"), parent, "NONE");
                 let defender = declaring.unwrap_or_else(|| {
                     crate::attack_target_v1::attacked_planeswalker(s, id)
                         .map_or(TargetKey::Player(o.controller.opponent()), |pw| {
@@ -1857,7 +2237,7 @@ impl<'a> Enc<'a> {
                 .as_ref()
                 .is_some_and(|a| a.controller == p);
         if activating {
-            self.g.feature("Activating", k);
+            self.g.feat(lit!("Activating"), k, "NONE");
         }
         self.process_micro(p, k);
         self.g.node(
@@ -1868,14 +2248,14 @@ impl<'a> Enc<'a> {
             "NONE",
         );
         if s.active_player == p {
-            self.g.feature("IsActivePlayer", k);
+            self.g.feat(lit!("IsActivePlayer"), k, "NONE");
         }
         if self.decider == p {
-            self.g.feature("IsDecisionPlayer", k);
+            self.g.feat(lit!("IsDecisionPlayer"), k, "NONE");
         }
         self.g.numeric("LifeTotal", ps.life, k);
         if s.active_player == p && ps.lands_played_this_turn == 0 {
-            self.g.feature("CanPlayLand", k);
+            self.g.feat(lit!("CanPlayLand"), k, "NONE");
         }
         self.g.numeric("LibrarySize", ps.library.len() as i32, k);
         if ps.poison_counters.0 > 0 {
@@ -1982,8 +2362,12 @@ impl<'a> Enc<'a> {
             ("BlackMana", 2),
             ("ColorlessMana", 5),
         ] {
-            self.g
-                .numeric(&format!("{name}{condition}"), i32::from(pool[index]), k);
+            let value = i32::from(pool[index]);
+            if condition.is_empty() {
+                self.g.numeric(name, value, k);
+            } else {
+                self.g.numeric(&format!("{name}{condition}"), value, k);
+            }
         }
     }
 
@@ -2000,7 +2384,7 @@ impl<'a> Enc<'a> {
                 .node(NodeType::StackObject, &name, k, stack_zone, "NONE");
             self.g.numeric("Depth", depth as i32 + 1, k);
             if item.controller == self.decider {
-                self.g.feature("isController", k);
+                self.g.feat(lit!("isController"), k, "NONE");
             }
             if s.objects.try_get(item.source).is_some()
                 && self.g.node(
@@ -2063,15 +2447,6 @@ fn cost_text_or_mana(c: &CostComponent) -> String {
     match c {
         CostComponent::Mana(cost) => mana_symbols(cost, false).concat(),
         other => cost_text(other),
-    }
-}
-
-fn split_costs(costs: &[CostComponent], ab: &mut Ab) {
-    for c in costs {
-        match c {
-            CostComponent::Mana(cost) => ab.mana = Some((*cost, false)),
-            other => ab.costs.push(cost_text(other)),
-        }
     }
 }
 
@@ -2493,48 +2868,49 @@ pub(crate) fn encode_decision_v1(
     }
 
     // GraphArrays: sorted UUID order
-    let mut order: Vec<JavaUuid> = enc.g.nodes.keys().copied().collect();
-    order.sort();
-    let local: HashMap<JavaUuid, i32> = order
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (*k, i as i32))
-        .collect();
+    let g = &enc.g;
+    let mut order: Vec<u32> = (0..g.nodes.len() as u32).collect();
+    order.sort_unstable_by_key(|&i| g.nodes[i as usize].key);
+    let mut local = vec![0i32; order.len()];
+    for (position, &i) in order.iter().enumerate() {
+        local[i as usize] = position as i32;
+    }
+    let edges: usize = g.nodes.iter().map(|n| n.children.len()).sum();
     let mut out = XmageGraphV1 {
         ids: Vec::with_capacity(order.len()),
         values: Vec::with_capacity(order.len()),
-        edge_child: Vec::new(),
-        edge_parent: Vec::new(),
-        edge_label: Vec::new(),
+        edge_child: Vec::with_capacity(edges),
+        edge_parent: Vec::with_capacity(edges),
+        edge_label: Vec::with_capacity(edges),
         decision_type: info.ty,
         candidates: Vec::with_capacity(candidates.len()),
         debug: None,
     };
     let mut names = Vec::new();
     let mut labels = Vec::new();
-    for (i, k) in order.iter().enumerate() {
-        let node = &enc.g.nodes[k];
+    for (position, &i) in order.iter().enumerate() {
+        let node = &g.nodes[i as usize];
         out.ids.push(node.id);
         out.values.push(node.value);
-        if debug {
-            names.push(node.name.clone().unwrap_or_default());
+        if let Some((node_names, label_text)) = &g.names {
+            names.push(node_names[i as usize].clone());
+            labels.extend(node.children.iter().map(|(_, l)| label_text[l].clone()));
         }
-        for (child, label) in &node.children {
-            out.edge_child.push(local[child]);
-            out.edge_parent.push(i as i32);
-            out.edge_label.push(feature_id(label));
-            if debug {
-                labels.push(label.clone());
-            }
+        for &(child, label) in &node.children {
+            out.edge_child.push(local[child as usize]);
+            out.edge_parent.push(position as i32);
+            out.edge_label.push(label);
         }
     }
     for key in &resolved {
         out.candidates.push(match key {
             CandidateKey::Use(answer) => *answer,
             // every key was given a node above; a miss would be an encoder bug
-            CandidateKey::Node(k) => {
-                CandidateV1::Node(local.get(k).map_or(u32::MAX, |&i| i as u32))
-            }
+            CandidateKey::Node(k) => CandidateV1::Node(
+                g.index
+                    .get(k)
+                    .map_or(u32::MAX, |&i| local[i as usize] as u32),
+            ),
         });
     }
     if debug {
@@ -2630,32 +3006,29 @@ pub fn describe_abilities_v1(state: &GameState, object: ObjectId) -> Vec<String>
         micro: Micro::default(),
         overlay: CombatOverlay::default(),
     };
-    enc.abilities(object)
+    let t = enc.template(object);
+    enc.abilities(object, &t)
         .iter()
         .map(|ab| {
-            let mut leaves: Vec<String> = Vec::new();
-            if let Some((cost, printed)) = &ab.mana {
-                leaves.push(format!("ManaValue={}", mana_value(cost)));
-                leaves.extend(mana_symbols(cost, *printed));
-            }
-            leaves.extend(
-                ab.costs
+            let mut leaves: Vec<String> =
+                ab.t.leaves
                     .iter()
-                    .chain(&ab.effects)
-                    .chain(&ab.leaves)
-                    .cloned(),
-            );
-            if ab.mana_ability {
+                    .map(|leaf| match leaf.numeric {
+                        Some(value) => format!("{}={value}", leaf.text),
+                        None => leaf.text.to_string(),
+                    })
+                    .collect();
+            if ab.t.mana_ability {
                 leaves.push("ManaAbility".into());
             }
-            let zone = match ab.zone {
+            let zone = match ab.t.zone {
                 AbZone::Any => "any zone".to_string(),
                 AbZone::In(z) => format!("{z:?}"),
             };
             format!(
                 "{} ({:?}, {zone}) | {}",
-                ab.name,
-                ab.kind,
+                ab.t.name.text,
+                ab.t.kind,
                 leaves.join(" ; ")
             )
         })
@@ -2837,6 +3210,9 @@ fn is_type_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+mod original_v1;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2978,5 +3354,101 @@ mod tests {
             seen_types.contains(&0) && seen_types.contains(&3),
             "{seen_types:?}"
         );
+    }
+
+    fn assert_same_as_original(
+        g: &XmageGraphV1,
+        o: &super::original_v1::XmageGraphV1,
+        decision: usize,
+    ) {
+        use super::original_v1::CandidateV1 as Old;
+        assert_eq!(g.ids, o.ids, "ids, decision {decision}");
+        assert_eq!(g.values, o.values, "values, decision {decision}");
+        assert_eq!(
+            g.edge_child, o.edge_child,
+            "edge_child, decision {decision}"
+        );
+        assert_eq!(
+            g.edge_parent, o.edge_parent,
+            "edge_parent, decision {decision}"
+        );
+        assert_eq!(
+            g.edge_label, o.edge_label,
+            "edge_label, decision {decision}"
+        );
+        assert_eq!(
+            g.decision_type as i32, o.decision_type as i32,
+            "type, decision {decision}"
+        );
+        let old: Vec<CandidateV1> = o
+            .candidates
+            .iter()
+            .map(|c| match c {
+                Old::Node(i) => CandidateV1::Node(*i),
+                Old::UseFalse => CandidateV1::UseFalse,
+                Old::UseTrue => CandidateV1::UseTrue,
+            })
+            .collect();
+        assert_eq!(g.candidates, old, "candidates, decision {decision}");
+        let (d, od) = (g.debug.as_ref().unwrap(), o.debug.as_ref().unwrap());
+        assert_eq!(d.node_names, od.node_names, "names, decision {decision}");
+        assert_eq!(d.edge_labels, od.edge_labels, "labels, decision {decision}");
+        assert_eq!(d.actions, od.actions, "actions, decision {decision}");
+    }
+
+    /// Every decision of seeded random games (XMage combat) encodes exactly
+    /// as the original string-building encoder (`original_v1`) encodes it,
+    /// and the cached per-definition templates give exactly what templates
+    /// rebuilt from the card definitions give.
+    #[test]
+    fn xmage_graph_cached_encoder_matches_the_original() {
+        use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+        let mut seed = 0x7e57_u64;
+        let mut decisions = 0;
+        for (game, decks) in [
+            ["Spy", "Rally"],
+            ["Terror", "Elves"],
+            ["Faeries", "Wildfire"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut session =
+                FastActorSessionV1::reset_with_decks_and_limits_flat_action_v2_environment_v2(
+                    game as u64 + 1,
+                    game as u64 + 201,
+                    400,
+                    40_000,
+                    decks.map(String::from),
+                )
+                .unwrap();
+            session
+                .set_combat_decisions_v1(crate::policy_surface_v5::CombatDecisionsV1::Xmage)
+                .unwrap();
+            while let FastActorResponseV1::Decision(d) = session.current_response() {
+                let cached = session.xmage_graph_v1(true).unwrap();
+                let (state, surface, actor, decision, candidates) =
+                    session.xmage_graph_inputs_for_test_v1();
+                let original = super::original_v1::encode_decision_v1(
+                    state, surface, actor, decision, candidates, true,
+                );
+                assert_same_as_original(&cached, &original, decisions);
+                TEMPLATE_CACHE.with(|on| on.set(false));
+                let rebuilt = session.xmage_graph_v1(true).unwrap();
+                TEMPLATE_CACHE.with(|on| on.set(true));
+                assert_eq!(cached, rebuilt, "decision {decisions}");
+                assert_eq!(session.xmage_graph_v1(false).unwrap().ids, cached.ids);
+                decisions += 1;
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let pick = ((seed >> 33) % u64::from(d.legal_action_count)) as u32;
+                session.step(d.episode_id, d.step, pick).unwrap();
+                if decisions > 2000 {
+                    break;
+                }
+            }
+        }
+        assert!(decisions > 300, "{decisions}");
     }
 }
