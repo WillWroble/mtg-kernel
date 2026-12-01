@@ -2514,7 +2514,13 @@ fn flat_validate_xmage_combat_relations_v1(
     state: &crate::state::GameState,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
     let own = |reference| {
-        flat_validate_controller_zone_v1(state, current.actor, reference, current.actor, Zone::Battlefield)
+        flat_validate_controller_zone_v1(
+            state,
+            current.actor,
+            reference,
+            current.actor,
+            Zone::Battlefield,
+        )
     };
     let opposing = |reference| {
         flat_validate_controller_zone_v1(
@@ -2762,8 +2768,10 @@ fn flat_validate_origin_decision_common_scoped_v42(
             candidate_count,
             ..
         } => {
-            let kind = if matches!(current.origin_decision, PolicyDecisionV5::AttackerTarget { .. })
-            {
+            let kind = if matches!(
+                current.origin_decision,
+                PolicyDecisionV5::AttackerTarget { .. }
+            ) {
                 FastActorDecisionKindV1::AttackerInclusion
             } else {
                 FastActorDecisionKindV1::BlockerInclusion
@@ -2776,9 +2784,10 @@ fn flat_validate_origin_decision_common_scoped_v42(
                 || current.substep_index != *candidate_index
                 || current.substep_count != *candidate_count
                 || expected.len() != current.candidates.len()
-                || expected.iter().zip(&current.candidates).any(|(e, c)| {
-                    e.semantic != c.semantic || e.policy_action != c.policy_action
-                })
+                || expected
+                    .iter()
+                    .zip(&current.candidates)
+                    .any(|(e, c)| e.semantic != c.semantic || e.policy_action != c.policy_action)
             {
                 return Err(invalid());
             }
@@ -11338,10 +11347,11 @@ impl FastActorSessionV1 {
         }
         let decision_kind = match &surfaced {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
-                FastActorDecisionKindV1::AttackerInclusion
+            PolicyDecisionV5::AttackerInclusion { .. }
+            | PolicyDecisionV5::AttackerTarget { .. } => FastActorDecisionKindV1::AttackerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
+                FastActorDecisionKindV1::BlockerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let mut current = FastActorCurrentDecisionV1 {
             actor,
@@ -16807,10 +16817,11 @@ mod tests {
         let (substep_index, substep_count) = origin_decision.substep();
         let decision_kind = match &origin_decision {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::AttackerTarget { .. } => {
-                FastActorDecisionKindV1::AttackerInclusion
+            PolicyDecisionV5::AttackerInclusion { .. }
+            | PolicyDecisionV5::AttackerTarget { .. } => FastActorDecisionKindV1::AttackerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
+                FastActorDecisionKindV1::BlockerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let candidates = core_policy_action_candidates_v5(&origin_decision, &session.state)
             .expect("flat origin fixture must produce canonical candidates");

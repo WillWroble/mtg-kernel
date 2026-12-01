@@ -63,13 +63,13 @@ fn xmage_surface() -> PolicySurfaceV5 {
     surface
 }
 
-/// Answers every XMage block decision from `assignment` (indexed like the
-/// sorted blockers) until the engine has the declaration; returns the
-/// decisions asked.
+/// Answers every XMage block decision from `assignment` until the engine
+/// has the declaration, which it has right after the last answer; returns
+/// the decisions asked and the surface.
 fn run_xmage_blocks(
     state: &mut GameState,
     assignment: &dyn Fn(ObjectId) -> Option<ObjectId>,
-) -> Vec<PolicyDecisionV5> {
+) -> (Vec<PolicyDecisionV5>, PolicySurfaceV5) {
     let mut surface = xmage_surface();
     let mut asked = Vec::new();
     while !state.engine.combat.blockers_declared {
@@ -89,13 +89,16 @@ fn run_xmage_blocks(
             )
             .unwrap();
     }
-    asked
+    (asked, surface)
 }
 
-/// The same declaration asked attacker by attacker (the inclusion scans).
+/// The same declaration asked attacker by attacker (the inclusion scans),
+/// up to the decision after it. H2 sends the engine these blocks only at
+/// that next decision when its last queued attackers have no unassigned
+/// blocker left, so the declaration is compared there.
 fn run_legacy_blocks(state: &mut GameState, assignment: &dyn Fn(ObjectId) -> Option<ObjectId>) {
     let mut surface = PolicySurfaceV5::new();
-    while !state.engine.combat.blockers_declared {
+    loop {
         match surface.next_decision(state).unwrap() {
             PolicyDecisionV5::BlockerInclusion {
                 attacker, blocker, ..
@@ -110,7 +113,7 @@ fn run_legacy_blocks(state: &mut GameState, assignment: &dyn Fn(ObjectId) -> Opt
                     },
                 )
                 .unwrap(),
-            other => panic!("expected a blocker inclusion decision, got {other:?}"),
+            _ => return,
         }
     }
 }
@@ -146,7 +149,7 @@ fn has_legal_completion(
 fn xmage_blocks_ask_each_blocker_by_id_offering_its_attackers_and_no_block() {
     let (mut state, attackers, mut blockers) = block_state(&[1, 1], 3);
     blockers.sort_unstable();
-    let asked = run_xmage_blocks(&mut state, &|b| (b == blockers[1]).then_some(attackers[1]));
+    let (asked, _) = run_xmage_blocks(&mut state, &|b| (b == blockers[1]).then_some(attackers[1]));
     assert_eq!(asked.len(), 3);
     for (index, decision) in asked.iter().enumerate() {
         assert_eq!(
@@ -218,8 +221,10 @@ fn xmage_menace_attacker_is_never_left_with_exactly_one_blocker() {
     let menace = attackers[0];
     let mut surface = xmage_surface();
     let first = surface.next_decision(&mut state).unwrap();
-    assert!(matches!(&first, PolicyDecisionV5::BlockerTarget { options, .. }
-        if *options == vec![None, Some(menace), Some(attackers[1])]));
+    assert!(
+        matches!(&first, PolicyDecisionV5::BlockerTarget { options, .. }
+        if *options == vec![None, Some(menace), Some(attackers[1])])
+    );
     surface
         .apply(
             &mut state,
@@ -233,8 +238,10 @@ fn xmage_menace_attacker_is_never_left_with_exactly_one_blocker() {
     // Only the menace attacker keeps the first block legal: a single option,
     // still asked (the inclusion scans' convention for a forced answer).
     let second = surface.next_decision(&mut state).unwrap();
-    assert!(matches!(&second, PolicyDecisionV5::BlockerTarget { options, .. }
-        if *options == vec![Some(menace)]));
+    assert!(
+        matches!(&second, PolicyDecisionV5::BlockerTarget { options, .. }
+        if *options == vec![Some(menace)])
+    );
     let refused = PolicyActionV5::ChooseBlockerTarget {
         actor: PlayerId::P1,
         blocker: blockers[1],
@@ -260,7 +267,7 @@ fn xmage_menace_attacker_is_never_left_with_exactly_one_blocker() {
 #[test]
 fn xmage_no_block_for_every_blocker_declares_no_blocks() {
     let (mut state, _, _) = block_state(&[1, 2], 3);
-    let asked = run_xmage_blocks(&mut state, &|_| None);
+    let (asked, _) = run_xmage_blocks(&mut state, &|_| None);
     assert_eq!(asked.len(), 3);
     assert!(state.engine.combat.blockers_declared);
     assert!(state.engine.combat.blocked_by.is_empty());
@@ -288,7 +295,8 @@ fn xmage_blocks_reach_the_engine_as_the_equivalent_attacker_major_answers() {
         }
         let of = |b: ObjectId| assignment[blockers.binary_search(&b).unwrap()];
         let (mut xmage, mut legacy) = (initial.clone(), initial.clone());
-        run_xmage_blocks(&mut xmage, &of);
+        let (_, mut surface) = run_xmage_blocks(&mut xmage, &of);
+        surface.next_decision(&mut xmage).unwrap();
         run_legacy_blocks(&mut legacy, &of);
         assert_eq!(xmage, legacy, "assignment {assignment:?}");
         compared += 1;
@@ -323,7 +331,10 @@ fn xmage_block_progress_carries_the_current_decided_and_remaining_blockers() {
     );
     assert_eq!(surface.xmage_attack_progress_v1(), None);
     let context = surface.privileged_scan_context().unwrap();
-    assert_eq!(context.current_stage, PolicySurfaceStageV5::BlockerInclusion);
+    assert_eq!(
+        context.current_stage,
+        PolicySurfaceStageV5::BlockerInclusion
+    );
     assert_eq!(
         context.private_combat_selection,
         Some(PrivateCombatSelectionIdsV5 {
@@ -399,10 +410,14 @@ fn xmage_attacks_ask_each_attacker_by_id_and_declare_the_same_aggregate() {
             }
         );
         let actions = legal_action_candidates_v5(&decision, &state).unwrap();
-        assert!(matches!(actions[0].record.semantic,
-            ActionSemanticV1::ChooseAttackerInclusion { include: false, .. }));
-        assert!(matches!(actions[1].record.semantic,
-            ActionSemanticV1::ChooseAttackerInclusion { include: true, .. }));
+        assert!(matches!(
+            actions[0].record.semantic,
+            ActionSemanticV1::ChooseAttackerInclusion { include: false, .. }
+        ));
+        assert!(matches!(
+            actions[1].record.semantic,
+            ActionSemanticV1::ChooseAttackerInclusion { include: true, .. }
+        ));
         if index == 1 {
             assert_eq!(
                 surface.xmage_attack_progress_v1(),
@@ -414,14 +429,19 @@ fn xmage_attacks_ask_each_attacker_by_id_and_declare_the_same_aggregate() {
             );
         }
         surface
-            .apply(&mut state, actions[usize::from(index != 1)].policy_action.clone())
+            .apply(
+                &mut state,
+                actions[usize::from(index != 1)].policy_action.clone(),
+            )
             .unwrap();
     }
+    // Asked by id, declared in the engine's eligible order (here the
+    // reverse of id order), as the inclusion scan declares them.
     assert!(state.engine.combat.attackers_declared);
-    assert_eq!(state.engine.combat.attackers, vec![attackers[0], attackers[2]]);
-    // The inclusion scan declaring the same attackers (in the engine's
-    // eligible order, here the reverse of id order) reaches the same state
-    // up to that order.
+    assert_eq!(
+        state.engine.combat.attackers,
+        vec![attackers[2], attackers[0]]
+    );
     let (mut legacy, mut surface) = (initial, PolicySurfaceV5::new());
     while !legacy.engine.combat.attackers_declared {
         let PolicyDecisionV5::AttackerInclusion { attacker, .. } =
@@ -440,11 +460,6 @@ fn xmage_attacks_ask_each_attacker_by_id_and_declare_the_same_aggregate() {
             )
             .unwrap();
     }
-    assert_eq!(
-        legacy.engine.combat.attackers,
-        vec![attackers[2], attackers[0]]
-    );
-    legacy.engine.combat.attackers.reverse();
     assert_eq!(state, legacy);
 }
 
