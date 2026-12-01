@@ -191,12 +191,11 @@ cap was my fix to my port, not part of your net.
 4. A short GPU smoke run: one update of 160 games, the losses finite, and the server's `NetGraph` output equal to a
    fresh `NetGraph` forward of the same checkpoint.
 
-## 7. Questions
+## 7. Decisions (Will, 2026-12-01)
 
-1. **Blocks.** The kernel asks attacker by attacker, "for attacker A, block with B?". XMage asks blocker by blocker,
-   "which attacker does B block?", over all attackers plus StopChoosing. Shall I change the kernel's blocking
-   decision to XMage's order, which changes the engine for this arm only? Or keep the kernel's order, shown as a
-   target choice with source B over {A, StopChoosing}?
-2. ~~Decisions XMage gives no head~~ **Settled:** each option is an ABILITY node, scored by the priority head (§3).
-3. **Life gained, life lost and tokens created this turn:** may I add exact per-turn counters to the kernel? They
-   change no rules.
+1. **Blocks, blocker by blocker, as the kernel's standard:** for each possible blocker, a CHOOSE_TARGET over the
+   attackers it can block, plus StopChoosing ("no block"). This replaces the kernel's attacker-by-attacker inclusion
+   questions for every player, so net-8 also restarts from block 1 on the new block decisions.
+2. **Choose decisions with no XMage head:** each option is an ABILITY node, scored by the priority head (§3).
+3. **Per-turn counters:** exact life gained, life lost and tokens created this turn are added to the kernel's state.
+   They change no rules.
