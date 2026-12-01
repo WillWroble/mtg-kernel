@@ -8575,6 +8575,20 @@ impl FastActorSessionV1 {
         &self.state
     }
 
+    /// The current decision as MageZero's XMage graph (`xmage_graph_v1`):
+    /// its candidates follow the legal actions' order. None at a terminal.
+    pub fn xmage_graph_v1(&self, debug_names: bool) -> Option<crate::xmage_graph_v1::XmageGraphV1> {
+        let current = self.current.as_ref()?;
+        Some(crate::xmage_graph_v1::encode_decision_v1(
+            &self.state,
+            &self.surface,
+            current.actor,
+            &current.origin_decision,
+            &current.candidates,
+            debug_names,
+        ))
+    }
+
     pub(crate) fn enable_spellbench_neutral_choices(&mut self) {
         assert_eq!(
             self.policy_step_count, 0,

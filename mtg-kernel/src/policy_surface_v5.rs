@@ -1688,6 +1688,25 @@ impl PolicySurfaceV5 {
         self.scan.is_some()
     }
 
+    /// Read-only view of an open combat scan for the XMage graph encoder:
+    /// the candidates answered so far and the ones answered "include".
+    pub(crate) fn combat_scan_progress_v1(&self) -> Option<(&[ObjectId], &[ObjectId])> {
+        match self.scan.as_ref()? {
+            CombatScanV5::Attackers {
+                ordered_candidates,
+                cursor,
+                selected,
+                ..
+            }
+            | CombatScanV5::Blockers {
+                ordered_candidates,
+                cursor,
+                selected,
+                ..
+            } => Some((&ordered_candidates[..*cursor], selected)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn reset_harness_context_for_test(&mut self) {
         let seats = self.inner.engine_window_seats_v1();

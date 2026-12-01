@@ -802,6 +802,46 @@ pub struct PlayerState {
         skip_serializing_if = "crate::standard_legends_v1::PoisonPreventionV1::is_false"
     )]
     pub poison_prevention_v1: crate::standard_legends_v1::PoisonPreventionV1,
+    /// Exact life gained, life lost and tokens created this turn (XMage's
+    /// `PlayerGainedLifeWatcher`, `PlayerLostLifeWatcher` and
+    /// `CreatedTokenWatcher`), read only by the XMage graph encoder
+    /// (`xmage_graph_v1`). Reset with `draws_this_turn`; absent on the wire
+    /// and in hashes while zero.
+    #[serde(default, skip_serializing_if = "TurnTalliesV1::is_zero")]
+    pub turn_tallies_v1: TurnTalliesV1,
+}
+
+/// A player's per-turn life and token tallies. Changes no rule; hashes
+/// nothing while zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTalliesV1 {
+    pub life_gained: u32,
+    pub life_lost: u32,
+    pub tokens_created: u32,
+}
+
+impl TurnTalliesV1 {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Adds a life change; a nonpositive amount adds nothing.
+    pub(crate) fn note_life(&mut self, gained: i64, lost: i64) {
+        let add = |tally: &mut u32, amount: i64| {
+            *tally = tally.saturating_add(u32::try_from(amount.max(0)).unwrap_or(u32::MAX));
+        };
+        add(&mut self.life_gained, gained);
+        add(&mut self.life_lost, lost);
+    }
+}
+
+impl Hash for TurnTalliesV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if !self.is_zero() {
+            "turn_tallies/v1".hash(state);
+            (self.life_gained, self.life_lost, self.tokens_created).hash(state);
+        }
+    }
 }
 
 /// A player's poison counter count. Hashes nothing while zero.
@@ -842,6 +882,7 @@ impl PlayerState {
             dungeon: DungeonStateV4::default(),
             poison_counters: PoisonCountersV1::default(),
             poison_prevention_v1: Default::default(),
+            turn_tallies_v1: TurnTalliesV1::default(),
         }
     }
 }
