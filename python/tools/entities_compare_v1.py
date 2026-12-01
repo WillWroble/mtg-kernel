@@ -215,11 +215,26 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
         path.write_text(json.dumps(config, separators=(",", ":")) + "\n", encoding="utf-8")
         subprocess.run([str(binary), str(path)], check=True)
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    trajectories = [json.loads(Path(pin["path"]).read_text(encoding="utf-8")) for pin in receipt["trajectories"]]
+    trajectories = [compacted(Path(pin["path"])) for pin in receipt["trajectories"]]
     ids = sorted(trajectory["episode"]["id"] for trajectory in trajectories)
     if receipt.get("complete") is not True or ids != expected or not same_pair(out, learner, opponent):
         raise SystemExit(f"seat {seat}: the collection is not exactly its {len(expected)}-case panel")
     return trajectories
+
+
+SCORED_KEYS = ("episode", "terminal")
+
+
+def compacted(path: Path) -> dict:
+    """A panel game reduced, in place, to what scoring and ``same_pair``
+    read: a full game is megabytes and a panel has 1,944."""
+    trajectory = json.loads(path.read_text(encoding="utf-8"))
+    if trajectory.keys() - set(SCORED_KEYS):
+        trajectory = {k: trajectory[k] for k in SCORED_KEYS}
+        partial = path.with_name(path.name + ".partial")
+        partial.write_text(json.dumps(trajectory, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(partial, path)
+    return trajectory
 
 
 def same_pair(out: Path, learner: dict, opponent: dict) -> bool:
