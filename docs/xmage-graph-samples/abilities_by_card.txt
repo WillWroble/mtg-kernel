@@ -1,0 +1,551 @@
+# ABILITY nodes of the 121 cards of the nine runtime decks
+
+Avenging Hunter
+  trample (Static, any zone) | 
+  Cast Avenging Hunter (Activated, Hand) | ManaValue=5 ; {4} ; {G}
+  Avenging Hunter#triggered0 (Triggered, Battlefield) | TakeInitiative { player: Controller } ; Etb
+
+Azorius Guildgate
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Azorius Guildgate (Activated, Hand) | 
+  {T}: Add {W}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Balustrade Spy
+  flying (Static, any zone) | 
+  Cast Balustrade Spy (Activated, Hand) | ManaValue=4 ; {3} ; {B}
+  Balustrade Spy#triggered0 (Triggered, Battlefield) | RevealUntilCardTypeAndMill { player: Target(0), card_type: Land } ; Etb
+
+Basilisk Gate
+  Play Basilisk Gate (Activated, Hand) | 
+  {T}: Add {C}. (Activated, Battlefield) | {T} ; ManaAbility
+  Basilisk Gate#activated0 (Activated, Battlefield) | ManaValue=2 ; {2} ; {T} ; Target:Creature ; PumpTargetByControlledSubtypeCount { target: Target(0), subtype: Gate } ; ActivateAsSorcery
+
+Black Mage's Rod
+  equipment (Static, any zone) | equipment:EquipmentDef { power_delta: 1, toughness_delta: 0, pt_controller_turn_only: false, add_subtype: Some(Wizard), controller_turn_keywords: Keywords(0), other_turn_keywords: Keywords(0), noncreature_spell_damage_to_each_opponent: 1, job_select: true, granted_activated_ability: None }
+  Cast Black Mage's Rod (Activated, Hand) | ManaValue=2 ; {1} ; {B}
+  Black Mage's Rod#activated0 (Activated, Battlefield) | ManaValue=3 ; {3} ; Target:ControlledCreature ; AttachSourceToTarget { object: Target(0) } ; ActivateAsSorcery
+  Black Mage's Rod#triggered0 (Triggered, Battlefield) | CreateTokenAndAttachSource { token_def: 159 } ; Etb
+
+Blood Fountain
+  Cast Blood Fountain (Activated, Hand) | ManaValue=1 ; {B}
+  Blood Fountain#activated0 (Activated, Battlefield) | ManaValue=4 ; {3} ; {B} ; {T} ; sacrifice {this} ; Target:UpToTwoCreatureCardsInOwnGraveyard ; MoveAllTargets { to_zone: Hand }
+  Blood Fountain#triggered0 (Triggered, Battlefield) | CreateToken { token_def: 132, controller: Controller } ; Etb
+
+Brainstorm
+  Cast Brainstorm (Activated, Hand) | ManaValue=1 ; {U} ; DrawCards { player: Controller, count: 3 } ; PutCardsFromHandOnLibraryTop { player: Controller, count: 2 }
+
+Burning-Tree Emissary
+  Cast Burning-Tree Emissary (Activated, Hand) | ManaValue=2 ; {R/G} ; {R/G}
+  Burning-Tree Emissary#triggered0 (Triggered, Battlefield) | AddMana { player: Controller, colors: [R, G] } ; Etb
+
+Cast Down
+  Cast Cast Down (Activated, Hand) | ManaValue=2 ; {1} ; {B} ; Target:NonlegendaryCreature ; Conditional { cond: TargetInZone(0, Battlefield), then: DestroyObject { object: Target(0) }, else_: Sequence([]) }
+
+Chain Lightning
+  Cast Chain Lightning (Activated, Hand) | ManaValue=1 ; {R} ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 3 } ; OfferAffectedPlayerSpellCopy { affected: Target(0) }
+
+Citadel Gate
+  as_enters_choose_color_other_than (Static, any zone) | as_enters_choose_color_other_than:W
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Citadel Gate (Activated, Hand) | 
+  {T}: Add {W}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Cleansing Wildfire
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Cast Cleansing Wildfire (Activated, Hand) | ManaValue=2 ; {1} ; {R} ; Target:Land ; DestroyTargetLandThenMaySearchBasicTapped { object: Target(0) } ; DrawCards { player: Controller, count: 1 }
+
+Clockwork Percussionist
+  haste (Static, any zone) | 
+  Cast Clockwork Percussionist (Activated, Hand) | ManaValue=1 ; {R}
+  Clockwork Percussionist#triggered0 (Triggered, Graveyard) | ImpulseDraw { count: 1, duration: UntilOwnersNextTurn } ; LeftBattlefieldToGraveyard
+
+Counterspell
+  Cast Counterspell (Activated, Hand) | ManaValue=2 ; {U} ; {U} ; Target:AnySpellOnStack ; Conditional { cond: TargetInZone(0, Stack), then: MoveObject { object: Target(0), to_zone: Graveyard }, else_: Sequence([]) }
+
+Cryogen Relic
+  Cast Cryogen Relic (Activated, Hand) | ManaValue=2 ; {1} ; {U}
+  Cryogen Relic#activated0 (Activated, Battlefield) | ManaValue=2 ; {1} ; {U} ; sacrifice {this} ; Target:UpToOneTappedCreature ; AddCountersToTarget { target_index: 0, optional: true, plus1_plus1: 0, lifelink: 0, stun: 1 }
+  Cryogen Relic#triggered0 (Triggered, Battlefield) | DrawCards { player: Controller, count: 1 } ; Etb
+  Cryogen Relic#triggered1 (Triggered, Graveyard) | DrawCards { player: Controller, count: 1 } ; LeftBattlefield
+
+Cryptic Serpent
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerGraveyardAnyType([Instant, Sorcery]) }
+  Cast Cryptic Serpent (Activated, Hand) | ManaValue=7 ; {5} ; {U} ; {U}
+
+Deem Inferior
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerDrawsThisTurn }
+  Cast Deem Inferior (Activated, Hand) | ManaValue=4 ; {3} ; {U} ; Target:NonlandPermanent ; PutObjectInOwnersLibrarySecondOrBottom { object: Target(0) }
+
+Deep Analysis
+  Cast Deep Analysis (Activated, Hand) | ManaValue=4 ; {3} ; {U} ; Target:AnyPlayer ; DrawCards { player: Target(0), count: 2 }
+  Flashback {1}{U}, pay 3 life (Activated, Graveyard) | ManaValue=2 ; {1} ; {U} ; pay 3 life ; Target:AnyPlayer ; DrawCards { player: Target(0), count: 2 }
+
+Dispel
+  Cast Dispel (Activated, Hand) | ManaValue=1 ; {U} ; Target:InstantSpellOnStack ; Conditional { cond: TargetInZone(0, Stack), then: MoveObject { object: Target(0), to_zone: Graveyard }, else_: Sequence([]) }
+
+Dread Return
+  Cast Dread Return (Activated, Hand) | ManaValue=4 ; {2} ; {B} ; {B} ; Target:CreatureCardInOwnGraveyard ; MoveObject { object: Target(0), to_zone: Battlefield }
+  Flashback SacrificeControlled { count: 3, filter: Creature } (Activated, Graveyard) | SacrificeControlled { count: 3, filter: Creature } ; Target:CreatureCardInOwnGraveyard ; MoveObject { object: Target(0), to_zone: Battlefield }
+
+Drossforge Bridge
+  indestructible (Static, any zone) | 
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Drossforge Bridge (Activated, Hand) | 
+  {T}: Add {B}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {R}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Elves of Deep Shadow
+  Cast Elves of Deep Shadow (Activated, Hand) | ManaValue=1 ; {G}
+  Elves of Deep Shadow#mana:B (Activated, Battlefield) | ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 1, max_activations_per_turn: None } ; ManaAbility
+
+Elvish Mystic
+  Cast Elvish Mystic (Activated, Hand) | ManaValue=1 ; {G}
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+End the Festivities
+  Cast End the Festivities (Activated, Hand) | ManaValue=1 ; {R} ; DamageOpponentAndTheirCreatures { amount: 1 }
+
+Eviscerator's Insight
+  Cast Eviscerator's Insight (Activated, Hand) | ManaValue=2 ; {1} ; {B} ; SacrificeControlled { count: 1, filter: ArtifactOrCreature } ; DrawCards { player: Controller, count: 2 }
+  Flashback {4}{B} (Activated, Graveyard) | ManaValue=5 ; {4} ; {B} ; DrawCards { player: Controller, count: 2 }
+
+Experimental Synthesizer
+  Cast Experimental Synthesizer (Activated, Hand) | ManaValue=1 ; {R}
+  Experimental Synthesizer#activated0 (Activated, Battlefield) | ManaValue=3 ; {2} ; {R} ; sacrifice {this} ; CreateToken { token_def: 134, controller: Controller } ; ActivateAsSorcery
+  Experimental Synthesizer#triggered0 (Triggered, Battlefield) | ImpulseDraw { count: 1, duration: EndOfTurn } ; Etb
+  Experimental Synthesizer#triggered1 (Triggered, Graveyard) | ImpulseDraw { count: 1, duration: EndOfTurn } ; LeftBattlefield
+
+Faerie Miscreant
+  flying (Static, any zone) | 
+  Cast Faerie Miscreant (Activated, Hand) | ManaValue=1 ; {U}
+  Faerie Miscreant#triggered0 (Triggered, Battlefield) | Conditional { cond: ControlsAnotherSourceCard, then: DrawCards { player: Controller, count: 1 }, else_: Sequence([]) } ; Etb
+
+Faerie Seer
+  flying (Static, any zone) | 
+  Cast Faerie Seer (Activated, Hand) | ManaValue=1 ; {U}
+  Faerie Seer#triggered0 (Triggered, Battlefield) | Scry { player: Controller, count: 2 } ; Etb
+
+Faithless Looting
+  Cast Faithless Looting (Activated, Hand) | ManaValue=1 ; {R} ; DrawCards { player: Controller, count: 2 } ; DiscardCards { player: Controller, count: 2 }
+  Flashback {2}{R} (Activated, Graveyard) | ManaValue=3 ; {2} ; {R} ; DrawCards { player: Controller, count: 2 } ; DiscardCards { player: Controller, count: 2 }
+
+Fanatical Offering
+  Cast Fanatical Offering (Activated, Hand) | ManaValue=2 ; {1} ; {B} ; SacrificeControlled { count: 1, filter: ArtifactOrCreature } ; DrawCards { player: Controller, count: 2 } ; CreateToken { token_def: 147, controller: Controller }
+
+Fiery Temper
+  madness_cost (Static, any zone) | madness_cost:{R}
+  Cast Fiery Temper (Activated, Hand) | ManaValue=3 ; {1} ; {R} ; {R} ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 3 }
+
+Fireblast
+  alt_cost (Static, any zone) | alt_cost:SacrificeControlled { count: 2, filter: WithSubtypeV1(Mountain) }|Always
+  Cast Fireblast (Activated, Hand) | ManaValue=6 ; {4} ; {R} ; {R} ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 4 }
+
+Force Spike
+  Cast Force Spike (Activated, Hand) | ManaValue=1 ; {U} ; Target:AnySpellOnStack ; CounterTargetUnlessPaysGeneric { target: Target(0), generic: 1 }
+
+Forest
+  Play Forest (Activated, Hand) | 
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Fyndhorn Elves
+  Cast Fyndhorn Elves (Activated, Hand) | ManaValue=1 ; {G}
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Galvanic Blast
+  Cast Galvanic Blast (Activated, Hand) | ManaValue=1 ; {R} ; Target:AnyTarget ; Conditional { cond: ControlsArtifactCount(3), then: DealDamage { target: Target(0), amount: 4 }, else_: DealDamage { target: Target(0), amount: 2 } }
+
+Gatecreeper Vine
+  defender (Static, any zone) | 
+  Cast Gatecreeper Vine (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Gatecreeper Vine#triggered0 (Triggered, Battlefield) | SearchLibraryToHand { player: Controller, filter: BasicLandOrGate } ; Etb
+
+Generous Ent
+  reach (Static, any zone) | 
+  Cast Generous Ent (Activated, Hand) | ManaValue=6 ; {5} ; {G}
+  Generous Ent#activated0 (Activated, Hand) | ManaValue=1 ; {1} ; DiscardSelf ; SearchLibraryToHand { player: Controller, filter: LandWithSubtype(Forest) }
+  Generous Ent#triggered0 (Triggered, Battlefield) | CreateToken { token_def: 144, controller: Controller } ; Etb
+
+Goblin Bushwhacker
+  kicker_cost (Static, any zone) | kicker_cost:{R}
+  Cast Goblin Bushwhacker (Activated, Hand) | ManaValue=1 ; {R}
+  Goblin Bushwhacker#triggered0 (Triggered, Battlefield) | Conditional { cond: WasKicked, then: PumpControlled { filter: AnyControlled, power: 1, toughness: 0, grant_haste: true }, else_: Sequence([]) } ; Etb
+
+Goblin Tomb Raider
+  static_self_boost (Static, any zone) | static_self_boost:1/0+haste
+  Cast Goblin Tomb Raider (Activated, Hand) | ManaValue=1 ; {R}
+
+Grab the Prize
+  Cast Grab the Prize (Activated, Hand) | ManaValue=2 ; {1} ; {R} ; DiscardCards(1) ; DrawCards { player: Controller, count: 2 } ; Conditional { cond: DiscardedNonLandForCost, then: DealDamage { target: Opponent, amount: 2 }, else_: Sequence([]) }
+
+Great Furnace
+  Play Great Furnace (Activated, Hand) | 
+  {T}: Add {R}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Guardian of the Guildpact
+  protection from monocolored (Static, any zone) | 
+  Cast Guardian of the Guildpact (Activated, Hand) | ManaValue=4 ; {3} ; {W}
+
+Guttersnipe
+  Cast Guttersnipe (Activated, Hand) | ManaValue=3 ; {2} ; {R}
+  Guttersnipe#triggered0 (Triggered, Battlefield) | DealDamage { target: Opponent, amount: 2 } ; CastInstantOrSorcery
+
+Harrier Strix
+  flying (Static, any zone) | 
+  Cast Harrier Strix (Activated, Hand) | ManaValue=1 ; {U}
+  Harrier Strix#activated0 (Activated, Battlefield) | ManaValue=3 ; {2} ; {U} ; DrawCards { player: Controller, count: 1 } ; DiscardCards { player: Controller, count: 1 }
+  Harrier Strix#triggered0 (Triggered, Battlefield) | TapObject { object: Target(0) } ; Etb
+
+Heap Gate
+  Play Heap Gate (Activated, Hand) | 
+  {T}: Add {C}. (Activated, Battlefield) | {T} ; ManaAbility
+  Heap Gate#mana0:W (Activated, Battlefield) | ManaValue=1 ; {1} ; ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Heap Gate#mana0:U (Activated, Battlefield) | ManaValue=1 ; {1} ; ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Heap Gate#mana0:B (Activated, Battlefield) | ManaValue=1 ; {1} ; ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Heap Gate#mana0:R (Activated, Battlefield) | ManaValue=1 ; {1} ; ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Heap Gate#mana0:G (Activated, Battlefield) | ManaValue=1 ; {1} ; ManaAbilityDef { cost: TapSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Heap Gate#activated0 (Activated, Battlefield) | ManaValue=1 ; {1} ; {T} ; TapOtherUntappedControlledPermanentWithSubtype(Gate) ; CreateToken { token_def: 149, controller: Controller }
+
+Highway Robbery
+  Cast Highway Robbery (Activated, Hand) | ManaValue=2 ; {1} ; {R} ; MayPayCostThen { discard: 1, sacrifice_lands: 1, return_permanent: None, then: DrawCards { player: Controller, count: 2 }, otherwise: None }
+  Plot {1}{R} (Activated, Hand) | ManaValue=2 ; {1} ; {R}
+
+Humbling Elder
+  Flash (Static, any zone) | 
+  Cast Humbling Elder (Activated, Hand) | ManaValue=1 ; {U}
+  Humbling Elder#triggered0 (Triggered, Battlefield) | PumpTargetUntilEndOfTurnDynamic { target: Target(0), power: Fixed(-2), toughness: Fixed(0) } ; Etb
+
+Hunter's Blowgun
+  equipment (Static, any zone) | equipment:EquipmentDef { power_delta: 1, toughness_delta: 1, pt_controller_turn_only: false, add_subtype: None, controller_turn_keywords: Keywords(128), other_turn_keywords: Keywords(2), noncreature_spell_damage_to_each_opponent: 0, job_select: false, granted_activated_ability: None }
+  Cast Hunter's Blowgun (Activated, Hand) | ManaValue=1 ; {1}
+  Hunter's Blowgun#activated0 (Activated, Battlefield) | ManaValue=2 ; {2} ; Target:ControlledCreature ; AttachSourceToTarget { object: Target(0) } ; ActivateAsSorcery
+
+Ichor Wellspring
+  Cast Ichor Wellspring (Activated, Hand) | ManaValue=2 ; {2}
+  Ichor Wellspring#triggered0 (Triggered, Battlefield) | DrawCards { player: Controller, count: 1 } ; Etb
+  Ichor Wellspring#triggered1 (Triggered, Graveyard) | DrawCards { player: Controller, count: 1 } ; LeftBattlefieldToGraveyard
+
+Idyllic Beachfront
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Idyllic Beachfront (Activated, Hand) | 
+  {T}: Add {W}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Island
+  Play Island (Activated, Hand) | 
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Journey to Nowhere
+  Cast Journey to Nowhere (Activated, Hand) | ManaValue=2 ; {1} ; {W}
+  Journey to Nowhere#triggered0 (Triggered, Battlefield) | ExileTargetLinkedToSource { object: Target(0) } ; Etb
+  Journey to Nowhere#triggered1 (Triggered, Graveyard) | ReturnObjectsExiledBySource ; LeftBattlefield
+
+Krark-Clan Shaman
+  Cast Krark-Clan Shaman (Activated, Hand) | ManaValue=1 ; {R}
+  Krark-Clan Shaman#activated0 (Activated, Battlefield) | SacrificeControlled { count: 1, filter: Artifact } ; DamageAllCreatures { filter: WithoutKeyword(Keywords(1)), amount: 1 }
+
+Land Grant
+  alt_cost (Static, any zone) | alt_cost:RevealHandIfNoCardsWithType(Land)|Always
+  Cast Land Grant (Activated, Hand) | ManaValue=2 ; {1} ; {G} ; SearchLibraryToHand { player: Controller, filter: LandWithSubtype(Forest) }
+
+Lava Dart
+  Cast Lava Dart (Activated, Hand) | ManaValue=1 ; {R} ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 1 }
+  Flashback SacrificeControlled { count: 1, filter: WithSubtypeV1(Mountain) } (Activated, Graveyard) | SacrificeControlled { count: 1, filter: WithSubtypeV1(Mountain) } ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 1 }
+
+Lead the Stampede
+  Cast Lead the Stampede (Activated, Hand) | ManaValue=3 ; {2} ; {G} ; LookTopSelectByTypeToHandBottomRest { player: Controller, count: 5, card_type: Creature }
+
+Lembas
+  Cast Lembas (Activated, Hand) | ManaValue=2 ; {2}
+  Lembas#activated0 (Activated, Battlefield) | ManaValue=2 ; {2} ; {T} ; sacrifice {this} ; GainLife { player: Controller, amount: 3 }
+  Lembas#triggered0 (Triggered, Battlefield) | Scry { player: Controller, count: 1 } ; DrawCards { player: Controller, count: 1 } ; Etb
+  Lembas#triggered1 (Triggered, Graveyard) | ShuffleTriggerSourceIntoOwnersLibrary ; LeftBattlefieldToGraveyard
+
+Lightning Bolt
+  Cast Lightning Bolt (Activated, Hand) | ManaValue=1 ; {R} ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 3 }
+
+Llanowar Elves
+  Cast Llanowar Elves (Activated, Hand) | ManaValue=1 ; {G}
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Lorien Revealed
+  Cast Lorien Revealed (Activated, Hand) | ManaValue=5 ; {3} ; {U} ; {U} ; DrawCards { player: Controller, count: 3 }
+  Lorien Revealed#activated0 (Activated, Hand) | ManaValue=1 ; {1} ; DiscardSelf ; SearchLibraryToHand { player: Controller, filter: LandWithSubtype(Island) }
+
+Lotleth Giant
+  Cast Lotleth Giant (Activated, Hand) | ManaValue=7 ; {6} ; {B}
+  Lotleth Giant#triggered0 (Triggered, Battlefield) | DealDamageDynamic { target: Target(0), amount: ControllerGraveyardCardsWithType(Creature) } ; Etb
+
+Lotus Petal
+  Cast Lotus Petal (Activated, Hand) | ManaValue=0 ; {0}
+  Lotus Petal#mana:W (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Lotus Petal#mana:U (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Lotus Petal#mana:B (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Lotus Petal#mana:R (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Lotus Petal#mana:G (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+
+Makeshift Munitions
+  Cast Makeshift Munitions (Activated, Hand) | ManaValue=2 ; {1} ; {R}
+  Makeshift Munitions#activated0 (Activated, Battlefield) | ManaValue=1 ; {1} ; SacrificeControlled { count: 1, filter: ArtifactOrCreature } ; Target:AnyTarget ; DealDamage { target: Target(0), amount: 1 }
+
+Masked Meower
+  haste (Static, any zone) | 
+  Cast Masked Meower (Activated, Hand) | ManaValue=1 ; {R}
+  Masked Meower#activated0 (Activated, Battlefield) | DiscardCards(1) ; sacrifice {this} ; DrawCards { player: Controller, count: 1 }
+
+Masked Vandal
+  Changeling (This card is every creature type.) (Static, any zone) | 
+  Cast Masked Vandal (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Masked Vandal#triggered0 (Triggered, Battlefield) | MayExileFromPlayersGraveyardMatchingThen { player: Controller, card_type: Creature, then: MoveObject { object: Target(0), to_zone: Exile } } ; Etb
+
+Mental Note
+  Cast Mental Note (Activated, Hand) | ManaValue=1 ; {U} ; MillCards { player: Controller, count: 2 } ; DrawCards { player: Controller, count: 1 }
+
+Mesmeric Fiend
+  Cast Mesmeric Fiend (Activated, Hand) | ManaValue=2 ; {1} ; {B}
+  Mesmeric Fiend#triggered0 (Triggered, Battlefield) | RevealHandChooseNonlandToLinkedExile { player: Target(0) } ; Etb
+  Mesmeric Fiend#triggered1 (Triggered, Graveyard) | ReturnLinkedExiledCardToOwnersHand ; LeftBattlefield
+
+Mistvault Bridge
+  indestructible (Static, any zone) | 
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Mistvault Bridge (Activated, Hand) | 
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {B}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Moon-Circuit Hacker
+  Cast Moon-Circuit Hacker (Activated, Hand) | ManaValue=2 ; {1} ; {U}
+  Moon-Circuit Hacker#activated0 (Activated, Hand) | ManaValue=1 ; {U} ; ReturnControlledUnblockedAttackerToOwnersHand ; PutSourceOntoBattlefieldTappedAndAttacking
+  Moon-Circuit Hacker#triggered0 (Triggered, Battlefield) | Choice { controller: Controller, options: [Sequence([]), Sequence([DrawCards { player: Controller, count: 1 }, DiscardCards { player: Controller, count: 1 }])] } ; DealsCombatDamageToPlayer
+
+Mountain
+  Play Mountain (Activated, Hand) | 
+  {T}: Add {R}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Murmuring Mystic
+  Cast Murmuring Mystic (Activated, Hand) | ManaValue=4 ; {3} ; {U}
+  Murmuring Mystic#triggered0 (Triggered, Battlefield) | CreateToken { token_def: 135, controller: Controller } ; CastInstantOrSorcery
+
+Myr Enforcer
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerBattlefieldAnyType([Artifact]) }
+  Cast Myr Enforcer (Activated, Hand) | ManaValue=7 ; {7}
+
+Nihil Spellbomb
+  Cast Nihil Spellbomb (Activated, Hand) | ManaValue=1 ; {1}
+  Nihil Spellbomb#activated0 (Activated, Battlefield) | {T} ; sacrifice {this} ; Target:AnyPlayer ; ExilePlayersGraveyard { player: Target(0) }
+  Nihil Spellbomb#triggered0 (Triggered, Graveyard) | MayPayManaThen { player: Controller, colored: [B], generic: 0, then: DrawCards { player: Controller, count: 1 } } ; LeftBattlefieldToGraveyard
+
+Ninja of the Deep Hours
+  Cast Ninja of the Deep Hours (Activated, Hand) | ManaValue=4 ; {3} ; {U}
+  Ninja of the Deep Hours#activated0 (Activated, Hand) | ManaValue=2 ; {1} ; {U} ; ReturnControlledUnblockedAttackerToOwnersHand ; PutSourceOntoBattlefieldTappedAndAttacking
+  Ninja of the Deep Hours#triggered0 (Triggered, Battlefield) | Choice { controller: Controller, options: [Sequence([]), DrawCards { player: Controller, count: 1 }] } ; DealsCombatDamageToPlayer
+
+Nyxborn Hydra
+  reach (Static, any zone) | 
+  trample (Static, any zone) | 
+  bestow (Static, any zone) | bestow:{X}{G}{G}|Creature
+  Cast Nyxborn Hydra (Activated, Hand) | ManaValue=1 ; {X} ; {G}
+
+Of One Mind
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 2, count: ControllerHasCreatureWithAndWithoutSubtype(Human) }
+  Cast Of One Mind (Activated, Hand) | ManaValue=3 ; {2} ; {U} ; DrawCards { player: Controller, count: 2 }
+
+Outlaw Medic
+  lifelink (Static, any zone) | 
+  Cast Outlaw Medic (Activated, Hand) | ManaValue=2 ; {1} ; {W}
+  Outlaw Medic#triggered0 (Triggered, Graveyard) | DrawCards { player: Controller, count: 1 } ; LeftBattlefieldToGraveyard
+
+Overgrown Battlement
+  defender (Static, any zone) | 
+  Cast Overgrown Battlement (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Overgrown Battlement#mana:G (Activated, Battlefield) | ManaAbilityDef { cost: TapSelf, amount: ControlledCreaturesWithKeyword(Keywords(512)), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+
+Ponder
+  Cast Ponder (Activated, Hand) | ManaValue=1 ; {U} ; LookAtLibraryTopAndReorder { player: Controller, count: 3 } ; MayShuffleLibrary { player: Controller } ; DrawCards { player: Controller, count: 1 }
+
+Preordain
+  Cast Preordain (Activated, Hand) | ManaValue=1 ; {U} ; Scry { player: Controller, count: 2 } ; DrawCards { player: Controller, count: 1 }
+
+Priest of Titania
+  Cast Priest of Titania (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Priest of Titania#mana:G (Activated, Battlefield) | ManaAbilityDef { cost: TapSelf, amount: Dynamic(BattlefieldPermanentsWithSubtype(Elf)), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+
+Prismatic Strands
+  Cast Prismatic Strands (Activated, Hand) | ManaValue=3 ; {2} ; {W} ; PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }
+  Flashback TapUntappedControlledPermanent(CreatureWithColor(W)) (Activated, Graveyard) | TapUntappedControlledPermanent(CreatureWithColor(W)) ; PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }
+
+Pulse of Murasa
+  Cast Pulse of Murasa (Activated, Hand) | ManaValue=3 ; {2} ; {G} ; Target:CreatureOrLandCardInGraveyard ; MoveObject { object: Target(0), to_zone: Hand } ; GainLife { player: Controller, amount: 6 }
+
+Quirion Ranger
+  Cast Quirion Ranger (Activated, Hand) | ManaValue=1 ; {G}
+  Quirion Ranger#activated0 (Activated, Battlefield) | ReturnControlledPermanentToOwnersHand(LandWithSubtype(Forest)) ; Target:Creature ; UntapObject { object: Target(0) }
+
+Rally at the Hornburg
+  Cast Rally at the Hornburg (Activated, Hand) | ManaValue=2 ; {1} ; {R} ; CreateToken { token_def: 133, controller: Controller } ; CreateToken { token_def: 133, controller: Controller } ; PumpControlled { filter: ControlledWithSubtype(Human), power: 0, toughness: 0, grant_haste: true }
+
+Reckless Impulse
+  Cast Reckless Impulse (Activated, Hand) | ManaValue=2 ; {1} ; {R} ; ImpulseDraw { count: 2, duration: UntilOwnersNextTurn }
+
+Reckoner's Bargain
+  Cast Reckoner's Bargain (Activated, Hand) | ManaValue=2 ; {1} ; {B} ; SacrificeControlled { count: 1, filter: ArtifactOrCreature } ; GainLifeEqualToPaidCostManaValue { player: Controller } ; DrawCards { player: Controller, count: 2 }
+
+Refurbished Familiar
+  flying (Static, any zone) | 
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerBattlefieldAnyType([Artifact]) }
+  Cast Refurbished Familiar (Activated, Hand) | ManaValue=4 ; {3} ; {B}
+  Refurbished Familiar#triggered0 (Triggered, Battlefield) | Conditional { cond: OpponentHasCardsInHand, then: DiscardCards { player: Opponent, count: 1 }, else_: DrawCards { player: Controller, count: 1 } } ; Etb
+
+Sacred Cat
+  lifelink (Static, any zone) | 
+  Cast Sacred Cat (Activated, Hand) | ManaValue=1 ; {W}
+  Sacred Cat#activated0 (Activated, Graveyard) | ManaValue=1 ; {W} ; exile {this} ; CreateToken { token_def: 148, controller: Controller } ; ActivateAsSorcery
+
+Sagu Wildling
+  flying (Static, any zone) | 
+  omen (Static, any zone) | omen:{G}|[Sorcery]|None|SearchLibraryToHand { player: Controller, filter: BasicLand }
+  Cast Sagu Wildling (Activated, Hand) | ManaValue=5 ; {4} ; {G}
+  Sagu Wildling#triggered0 (Triggered, Battlefield) | GainLife { player: Controller, amount: 3 } ; Etb
+
+Saiba Cryptomancer
+  hexproof (Static, any zone) | 
+  Flash (Static, any zone) | 
+  Cast Saiba Cryptomancer (Activated, Hand) | ManaValue=2 ; {1} ; {U}
+  Saiba Cryptomancer#triggered0 (Triggered, Battlefield) | BackupTarget { target: Target(0), keyword: Keywords(2048) } ; Etb
+
+Saruli Caretaker
+  defender (Static, any zone) | 
+  Cast Saruli Caretaker (Activated, Hand) | ManaValue=1 ; {G}
+  Saruli Caretaker#mana:W (Activated, Battlefield) | ManaAbilityDef { cost: TapSelfAndOtherUntappedControlledCreature, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Saruli Caretaker#mana:U (Activated, Battlefield) | ManaAbilityDef { cost: TapSelfAndOtherUntappedControlledCreature, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Saruli Caretaker#mana:B (Activated, Battlefield) | ManaAbilityDef { cost: TapSelfAndOtherUntappedControlledCreature, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Saruli Caretaker#mana:R (Activated, Battlefield) | ManaAbilityDef { cost: TapSelfAndOtherUntappedControlledCreature, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Saruli Caretaker#mana:G (Activated, Battlefield) | ManaAbilityDef { cost: TapSelfAndOtherUntappedControlledCreature, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+
+Sea Gate
+  as_enters_choose_color_other_than (Static, any zone) | as_enters_choose_color_other_than:U
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Sea Gate (Activated, Hand) | 
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Seat of the Synod
+  Play Seat of the Synod (Activated, Hand) | 
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Silverbluff Bridge
+  indestructible (Static, any zone) | 
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Silverbluff Bridge (Activated, Hand) | 
+  {T}: Add {U}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {R}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Slagwoods Bridge
+  indestructible (Static, any zone) | 
+  enters_battlefield_tapped (Static, any zone) | enters_battlefield_tapped:
+  Play Slagwoods Bridge (Activated, Hand) | 
+  {T}: Add {R}. (Activated, Battlefield) | {T} ; ManaAbility
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Sleep of the Dead
+  Cast Sleep of the Dead (Activated, Hand) | ManaValue=1 ; {U} ; Target:Creature ; TapObject { object: Target(0) } ; SkipNextUntap { object: Target(0) }
+  Escape {2}{U}, ExileOtherCardsFromOwnGraveyard(3) (Activated, Graveyard) | ManaValue=3 ; {2} ; {U} ; ExileOtherCardsFromOwnGraveyard(3) ; Target:Creature ; TapObject { object: Target(0) } ; SkipNextUntap { object: Target(0) }
+
+Snap
+  Cast Snap (Activated, Hand) | ManaValue=2 ; {1} ; {U} ; Target:Creature ; MoveObject { object: Target(0), to_zone: Hand } ; UntapUpToLands { chooser: Controller, max_targets: 2 }
+
+Sneaky Snacker
+  flying (Static, any zone) | 
+  Cast Sneaky Snacker (Activated, Hand) | ManaValue=2 ; {U} ; {B}
+  Sneaky Snacker#triggered0 (Triggered, Graveyard) | ReturnAbilitySourceFromGraveyard { tapped: true } ; DrawNth(3)
+
+Snow-Covered Forest
+  Play Snow-Covered Forest (Activated, Hand) | 
+  {T}: Add {G}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Spell Pierce
+  Cast Spell Pierce (Activated, Hand) | ManaValue=1 ; {U} ; Target:NoncreatureSpellOnStack ; CounterTargetUnlessPaysGeneric { target: Target(0), generic: 2 }
+
+Spellstutter Sprite
+  flying (Static, any zone) | 
+  Flash (Static, any zone) | 
+  Cast Spellstutter Sprite (Activated, Hand) | ManaValue=2 ; {1} ; {U}
+  Spellstutter Sprite#triggered0 (Triggered, Battlefield) | MoveObject { object: Target(0), to_zone: Graveyard } ; Etb
+
+Squadron Hawk
+  flying (Static, any zone) | 
+  Cast Squadron Hawk (Activated, Hand) | ManaValue=2 ; {1} ; {W}
+  Squadron Hawk#triggered0 (Triggered, Battlefield) | SearchLibraryToHandUpTo { player: Controller, filter: CardDefinition(112), max_targets: 3 } ; Etb
+
+Swamp
+  Play Swamp (Activated, Hand) | 
+  {T}: Add {B}. (Activated, Battlefield) | {T} ; ManaAbility
+
+The Modern Age
+  saga (Static, any zone) | saga:DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };TransformSagaSource
+  transform_face (Static, any zone) | transform_face:Vector Glider
+  Cast The Modern Age (Activated, Hand) | ManaValue=2 ; {1} ; {U}
+
+Thought Scour
+  Cast Thought Scour (Activated, Hand) | ManaValue=1 ; {U} ; Target:AnyPlayer ; MillCards { player: Target(0), count: 2 } ; DrawCards { player: Controller, count: 1 }
+
+Thoughtcast
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerBattlefieldAnyType([Artifact]) }
+  Cast Thoughtcast (Activated, Hand) | ManaValue=5 ; {4} ; {U} ; DrawCards { player: Controller, count: 2 }
+
+Thraben Charm
+  Cast Thraben Charm (Activated, Hand) | ManaValue=2 ; {1} ; {W} ; Target:Creature ; DealDamageByControlledCreatureCount { target: Target(0), multiplier: 2 } ; Target:EnchantmentPermanent ; DestroyObject { object: Target(0) } ; Target:UpToTwoPlayers ; ExileTargetPlayersGraveyards
+
+Timberwatch Elf
+  Cast Timberwatch Elf (Activated, Hand) | ManaValue=3 ; {2} ; {G}
+  Timberwatch Elf#activated0 (Activated, Battlefield) | {T} ; Target:Creature ; PumpTargetUntilEndOfTurnDynamic { target: Target(0), power: BattlefieldPermanentsWithSubtype(Elf), toughness: BattlefieldPermanentsWithSubtype(Elf) }
+
+Tinder Wall
+  defender (Static, any zone) | 
+  Cast Tinder Wall (Activated, Hand) | ManaValue=1 ; {G}
+  Tinder Wall#mana:R (Activated, Battlefield) | ManaAbilityDef { cost: SacrificeSelf, amount: Fixed(2), controller_damage: 0, max_activations_per_turn: None } ; ManaAbility
+  Tinder Wall#activated0 (Activated, Battlefield) | ManaValue=1 ; {R} ; sacrifice {this} ; Target:Creature ; DealDamage { target: Target(0), amount: 2 }
+
+Tolarian Terror
+  ward_cost (Static, any zone) | ward_cost:Generic(2)
+  generic_cost_reduction (Static, any zone) | generic_cost_reduction:GenericCostReductionDef { generic_per_count: 1, count: ControllerGraveyardAnyType([Instant, Sorcery]) }
+  Cast Tolarian Terror (Activated, Hand) | ManaValue=7 ; {6} ; {U}
+
+Toxin Analysis
+  Cast Toxin Analysis (Activated, Hand) | ManaValue=1 ; {B} ; Target:Creature ; GrantKeywordTargetUntilEndOfTurn { object: Target(0), keyword: Keywords(1152) } ; CreateToken { token_def: 160, controller: Controller }
+
+Troll of Khazad-dum
+  minimum_blockers (Static, any zone) | minimum_blockers:3
+  Cast Troll of Khazad-dum (Activated, Hand) | ManaValue=6 ; {5} ; {B}
+  Troll of Khazad-dum#activated0 (Activated, Hand) | ManaValue=1 ; {1} ; DiscardSelf ; SearchLibraryToHand { player: Controller, filter: LandWithSubtype(Swamp) }
+
+Twisted Landscape
+  Play Twisted Landscape (Activated, Hand) | 
+  {T}: Add {C}. (Activated, Battlefield) | {T} ; ManaAbility
+  Twisted Landscape#activated0 (Activated, Battlefield) | {T} ; sacrifice {this} ; SearchLibraryToBattlefieldTapped { player: Controller, filter: BasicLandWithAnySubtype([Swamp, Mountain, Forest]) }
+  Twisted Landscape#activated1 (Activated, Hand) | ManaValue=3 ; {B} ; {R} ; {G} ; DiscardSelf ; DrawCards { player: Controller, count: 1 }
+
+Vault of Whispers
+  Play Vault of Whispers (Activated, Hand) | 
+  {T}: Add {B}. (Activated, Battlefield) | {T} ; ManaAbility
+
+Voldaren Epicure
+  Cast Voldaren Epicure (Activated, Hand) | ManaValue=1 ; {R}
+  Voldaren Epicure#triggered0 (Triggered, Battlefield) | DealDamage { target: Opponent, amount: 1 } ; CreateToken { token_def: 132, controller: Controller } ; Etb
+
+Wall of Roots
+  defender (Static, any zone) | 
+  Cast Wall of Roots (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Wall of Roots#mana:G (Activated, Battlefield) | ManaAbilityDef { cost: PutMinus0Minus1CounterOnSelf, amount: Fixed(1), controller_damage: 0, max_activations_per_turn: Some(1) } ; ManaAbility
+
+Wellwisher
+  Cast Wellwisher (Activated, Hand) | ManaValue=2 ; {1} ; {G}
+  Wellwisher#activated0 (Activated, Battlefield) | {T} ; GainLifeDynamic { player: Controller, amount: BattlefieldPermanentsWithSubtype(Elf) }
+
+Winding Way
+  Cast Winding Way (Activated, Hand) | ManaValue=2 ; {1} ; {G} ; Choice { controller: Controller, options: [RevealTopAndPartitionByType { player: Controller, count: 4, card_type: Creature, matching_to: Hand, rest_to: Graveyard }, RevealTopAndPartitionByType { player: Controller, count: 4, card_type: Land, matching_to: Hand, rest_to: Graveyard }] }
+
+Writhing Chrysalis
+  reach (Static, any zone) | 
+  Cast Writhing Chrysalis (Activated, Hand) | ManaValue=4 ; {2} ; {R} ; {G}
+  Writhing Chrysalis#triggered0 (Triggered, Stack) | CreateToken { token_def: 154, controller: Controller } ; CreateToken { token_def: 154, controller: Controller } ; CastSelf
+  Writhing Chrysalis#triggered1 (Triggered, Battlefield) | BindPlusOnePlusOneCounterToTriggerSource ; SacrificeAnotherWithSubtype(Eldrazi)

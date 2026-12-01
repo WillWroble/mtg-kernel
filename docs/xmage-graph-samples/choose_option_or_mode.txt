@@ -1,0 +1,155 @@
+# choose_option_or_mode: game 1 (Burn vs CawGates), turn 3, step Main1, deciding seat P1
+
+ROOT #7  decision type MAKE_CHOICE
+  [PRECOMBAT_MAIN, TurnNumber=6, MAKE_CHOICE, EffectOption:Sea Gate]
+  CARD "StopChoosing" #126
+  ZONE "Exile" #196
+    ZONE "Permanent - Exile" #177
+  PLAYER "PlayerB" #46
+    [IsActivePlayer, IsDecisionPlayer, LifeTotal=19, CanPlayLand, LibrarySize=49, GreenMana, RedMana, BlueMana=1, WhiteMana, BlackMana, ColorlessMana=1, HandSize=8, SpellsCastThisTurn, LifeGainedThisTurn, LifeLostThisTurn, TokensCreatedThisTurn]
+    ABILITY "PassAbility" #127
+    ZONE "Graveyard" #75
+      [GraveyardSize=1]
+      CARD "Brainstorm" #206
+        [static:INSTANT, BlueCard, ManaValue=1, {U}]
+        ABILITY "Cast Brainstorm" #124
+          [ManaValue=1, {U}, DrawCards { player: Controller, count: 3 }, PutCardsFromHandOnLibraryTop { player: Controller, count: 2 }]
+    ZONE "Hand" #102
+      CARD "Squadron Hawk" #128
+        [static:PermanentType, static:CREATURE, WhiteCard, static:BIRD, ManaValue=2, {1}, {W}]
+        ABILITY "flying" #107
+        ABILITY "Cast Squadron Hawk" #175
+          [ManaValue=2, {1}, {W}]
+      CARD "Squadron Hawk" #209
+        [static:PermanentType, static:CREATURE, WhiteCard, static:BIRD, ManaValue=2, {1}, {W}]
+        (see ABILITY "flying" #107)
+        ABILITY "Cast Squadron Hawk" #61
+          [ManaValue=2, {1}, {W}]
+      CARD "Guardian of the Guildpact" #130
+        [static:PermanentType, static:CREATURE, WhiteCard, static:SPIRIT, ManaValue=4, {3}, {W}]
+        ABILITY "protection from monocolored" #122
+        ABILITY "Cast Guardian of the Guildpact" #200
+          [ManaValue=4, {3}, {W}]
+      CARD "Prismatic Strands" #62
+        [static:INSTANT, WhiteCard, ManaValue=3, {2}, {W}]
+        ABILITY "Cast Prismatic Strands" #28
+          [ManaValue=3, {2}, {W}, PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }]
+      CARD "Prismatic Strands" #63
+        [static:INSTANT, WhiteCard, ManaValue=3, {2}, {W}]
+        ABILITY "Cast Prismatic Strands" #19
+          [ManaValue=3, {2}, {W}, PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }]
+      CARD "Citadel Gate" #77
+        [static:PermanentType, static:LAND, ColorlessCard, static:GATE, ManaValue]
+        ABILITY "as_enters_choose_color_other_than" #152
+          [as_enters_choose_color_other_than:W]
+        ABILITY "enters_battlefield_tapped" #229
+          [enters_battlefield_tapped:]
+        ABILITY "Play Citadel Gate" #79
+          [CanActivate]
+      CARD "Sea Gate" #52
+        [static:PermanentType, static:LAND, ColorlessCard, static:GATE, ManaValue]
+        ABILITY "as_enters_choose_color_other_than" #1
+          [as_enters_choose_color_other_than:U]
+        ABILITY "enters_battlefield_tapped" #51
+          [enters_battlefield_tapped:]
+        ABILITY "Play Sea Gate" #197
+          [CanActivate]
+        ABILITY "Color" #93  <== candidate [0]
+          [White]
+        ABILITY "Color" #188  <== candidate [1]
+          [Black]
+        ABILITY "Color" #210  <== candidate [2]
+          [Red]
+        ABILITY "Color" #12  <== candidate [3]
+          [Green]
+      CARD "The Modern Age" #85
+        [static:PermanentType, static:ENCHANTMENT, BlueCard, static:SAGA, ManaValue=2, {1}, {U}]
+        ABILITY "saga" #99
+          [saga:DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };TransformSagaSource]
+        ABILITY "transform_face" #192
+          [transform_face:Vector Glider]
+        ABILITY "Cast The Modern Age" #113
+          [ManaValue=2, {1}, {U}, CanActivate]
+    ZONE "CommandZone" #42
+    ZONE "Battlefield" #44
+      [BattlefieldSize=2]
+      PERMANENT "Basilisk Gate" #178
+        [static:Basilisk Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "{T}: Add {C}." #94
+          [{T}, ManaAbility]
+        ABILITY "Basilisk Gate#activated0" #163
+          [ManaValue=2, {2}, {T}, Target:Creature, PumpTargetByControlledSubtypeCount { target: Target(0), subtype: Gate }, ActivateAsSorcery]
+        ABILITY "Play Basilisk Gate" #95
+      PERMANENT "Island" #155
+        [static:Island, static:PermanentType, LAND, static:ColorlessCard, ISLAND, ManaValue, Tapped]
+        ABILITY "{T}: Add {U}." #141
+          [{T}, ManaAbility]
+        ABILITY "Play Island" #211
+  PLAYER "PlayerA" #57
+    [LifeTotal=17, LibrarySize=50, GreenMana, RedMana, BlueMana, WhiteMana, BlackMana, ColorlessMana, HandSize=4, SpellsCastThisTurn, LifeGainedThisTurn, LifeLostThisTurn, TokensCreatedThisTurn]
+    (see ABILITY "PassAbility" #127)
+    ZONE "Graveyard" #133
+      [GraveyardSize=4]
+      CARD "Mountain" #198
+        [static:PermanentType, static:LAND, ColorlessCard, static:MOUNTAIN, ManaValue]
+        ABILITY "Play Mountain" #18
+      CARD "Masked Meower" #43
+        [static:PermanentType, static:CREATURE, RedCard, static:SPIDER, static:CAT, static:HERO, ManaValue=1, {R}]
+        ABILITY "haste" #20
+        ABILITY "Cast Masked Meower" #150
+          [ManaValue=1, {R}]
+      CARD "Lightning Bolt" #220
+        [static:INSTANT, RedCard, ManaValue=1, {R}]
+        ABILITY "Cast Lightning Bolt" #38
+          [ManaValue=1, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 3 }]
+      CARD "Lava Dart" #139
+        [static:INSTANT, RedCard, ManaValue=1, {R}]
+        ABILITY "Flashback SacrificeControlled { count: 1, filter: WithSubtypeV1(Mountain) }" #184
+          [SacrificeControlled { count: 1, filter: WithSubtypeV1(Mountain) }, Target:AnyTarget, DealDamage { target: Target(0), amount: 1 }, CanActivate]
+        ABILITY "Cast Lava Dart" #218
+          [ManaValue=1, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 1 }]
+    ZONE "Hand" #27
+      CARD "Sneaky Snacker" #9
+        [static:PermanentType, static:CREATURE, BlackCard, BlueCard, MultiColored, static:FAERIE, static:ROGUE, ManaValue=2, {U}, {B}]
+        (see ABILITY "flying" #107)
+        ABILITY "Cast Sneaky Snacker" #131
+          [ManaValue=2, {U}, {B}]
+      CARD "Highway Robbery" #15
+        [static:SORCERY, RedCard, ManaValue=2, {1}, {R}]
+        ABILITY "Cast Highway Robbery" #169
+          [ManaValue=2, {1}, {R}, MayPayCostThen { discard: 1, sacrifice_lands: 1, return_permanent: None, then: DrawCards { player: Controller, count: 2 }, otherwise: None }]
+        ABILITY "Plot {1}{R}" #151
+          [ManaValue=2, {1}, {R}]
+      CARD "Fiery Temper" #170
+        [static:INSTANT, RedCard, ManaValue=3, {1}, {R}]
+        ABILITY "madness_cost" #101
+          [madness_cost:{R}]
+        ABILITY "Cast Fiery Temper" #202
+          [ManaValue=3, {1}, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 3 }]
+      CARD "Guttersnipe" #214
+        [static:PermanentType, static:CREATURE, RedCard, static:GOBLIN, static:SHAMAN, ManaValue=3, {2}, {R}]
+        ABILITY "Cast Guttersnipe" #123
+          [ManaValue=3, {2}, {R}]
+    ZONE "CommandZone" #219
+    ZONE "Battlefield" #193
+      [BattlefieldSize=2]
+      PERMANENT "Mountain" #164
+        [static:Mountain, static:PermanentType, LAND, static:ColorlessCard, MOUNTAIN, ManaValue, Tapped]
+        ABILITY "{T}: Add {R}." #159
+          [{T}, ManaAbility]
+        ABILITY "Play Mountain" #2
+      PERMANENT "Mountain" #115
+        [static:Mountain, static:PermanentType, LAND, static:ColorlessCard, MOUNTAIN, ManaValue, Tapped]
+        ABILITY "{T}: Add {R}." #3
+          [{T}, ManaAbility]
+        ABILITY "Play Mountain" #4
+  ZONE "Stack" #104
+    [StackSize]
+
+candidates (action order):
+  [0] ABILITY "Color" #93  <- ChooseEffectColor { actor: P1, source: CardStableRefV1 { arena_id: 71, card_db_id: 100, owner: P1, controller: P1, zone: Hand, zone_change_count: 1 }, color: W }
+  [1] ABILITY "Color" #188  <- ChooseEffectColor { actor: P1, source: CardStableRefV1 { arena_id: 71, card_db_id: 100, owner: P1, controller: P1, zone: Hand, zone_change_count: 1 }, color: B }
+  [2] ABILITY "Color" #210  <- ChooseEffectColor { actor: P1, source: CardStableRefV1 { arena_id: 71, card_db_id: 100, owner: P1, controller: P1, zone: Hand, zone_change_count: 1 }, color: R }
+  [3] ABILITY "Color" #12  <- ChooseEffectColor { actor: P1, source: CardStableRefV1 { arena_id: 71, card_db_id: 100, owner: P1, controller: P1, zone: Hand, zone_change_count: 1 }, color: G }
+
+230 nodes, 406 edges

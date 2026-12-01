@@ -1,0 +1,277 @@
+# attackers_mid_declaration: game 1 (Burn vs CawGates), turn 10, step DeclareAttackers, deciding seat P1
+
+ROOT #5  decision type CHOOSE_TARGET
+  [DECLARE_ATTACKERS, TurnNumber=20, CHOOSE_TARGET, attack with: {this} ?:Choose a target:player, planeswalker, or battle to attack]
+  CARD "StopChoosing" #174  <== candidate [0]
+  ZONE "Exile" #286
+    ZONE "Permanent - Exile" #250
+      CARD "Lava Dart" #195
+        [static:INSTANT, RedCard, ManaValue=1, {R}]
+        ABILITY "Cast Lava Dart" #319
+          [ManaValue=1, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 1 }]
+      CARD "Sacred Cat" #247
+        [static:PermanentType, static:CREATURE, WhiteCard, static:CAT, ManaValue=1, {W}]
+        ABILITY "lifelink" #342
+        ABILITY "Cast Sacred Cat" #305
+          [ManaValue=1, {W}]
+      CARD "Prismatic Strands" #106
+        [static:INSTANT, WhiteCard, ManaValue=3, {2}, {W}]
+        ABILITY "Cast Prismatic Strands" #37
+          [ManaValue=3, {2}, {W}, PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }]
+      CARD "Prismatic Strands" #77
+        [static:INSTANT, WhiteCard, ManaValue=3, {2}, {W}]
+        ABILITY "Cast Prismatic Strands" #31
+          [ManaValue=3, {2}, {W}, PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }]
+      CARD "Prismatic Strands" #78
+        [static:INSTANT, WhiteCard, ManaValue=3, {2}, {W}]
+        ABILITY "Cast Prismatic Strands" #18
+          [ManaValue=3, {2}, {W}, PreventDamageFromChosenColorUntilEndOfTurn { player: Controller }]
+      CARD "Mountain" #288
+        [static:PermanentType, static:LAND, ColorlessCard, static:MOUNTAIN, ManaValue]
+        ABILITY "Play Mountain" #17
+      CARD "Masked Meower" #49
+        [static:PermanentType, static:CREATURE, RedCard, static:SPIDER, static:CAT, static:HERO, ManaValue=1, {R}]
+        ABILITY "haste" #19
+        ABILITY "Cast Masked Meower" #212
+          [ManaValue=1, {R}]
+      CARD "Lightning Bolt" #323
+        [static:INSTANT, RedCard, ManaValue=1, {R}]
+        ABILITY "Cast Lightning Bolt" #45
+          [ManaValue=1, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 3 }]
+      CARD "Mountain" #157
+        [static:PermanentType, static:LAND, ColorlessCard, static:MOUNTAIN, ManaValue]
+        ABILITY "Play Mountain" #3
+      CARD "Highway Robbery" #14
+        [static:SORCERY, RedCard, ManaValue=2, {1}, {R}]
+        ABILITY "Cast Highway Robbery" #240
+          [ManaValue=2, {1}, {R}, MayPayCostThen { discard: 1, sacrifice_lands: 1, return_permanent: None, then: DrawCards { player: Controller, count: 2 }, otherwise: None }]
+      CARD "Grab the Prize" #216
+        [static:SORCERY, RedCard, ManaValue=2, {1}, {R}]
+        ABILITY "Cast Grab the Prize" #69
+          [ManaValue=2, {1}, {R}, DiscardCards(1), DrawCards { player: Controller, count: 2 }, Conditional { cond: DiscardedNonLandForCost, then: DealDamage { target: Opponent, amount: 2 }, else_: Sequence([]) }]
+      CARD "Mountain" #233
+        [static:PermanentType, static:LAND, ColorlessCard, static:MOUNTAIN, ManaValue]
+        ABILITY "Play Mountain" #2
+      CARD "Mountain" #125
+        [static:PermanentType, static:LAND, ColorlessCard, static:MOUNTAIN, ManaValue]
+        ABILITY "Play Mountain" #254
+      CARD "Fireblast" #265
+        [static:INSTANT, RedCard, ManaValue=6, {4}, {R}]
+        ABILITY "alt_cost" #139
+          [alt_cost:SacrificeControlled { count: 2, filter: WithSubtypeV1(Mountain) }|Always]
+        ABILITY "Cast Fireblast" #154
+          [ManaValue=6, {4}, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 4 }]
+      CARD "Sneaky Snacker" #9
+        [static:PermanentType, static:CREATURE, BlackCard, BlueCard, MultiColored, static:FAERIE, static:ROGUE, ManaValue=2, {U}, {B}]
+        ABILITY "flying" #141
+        ABILITY "Cast Sneaky Snacker" #183
+          [ManaValue=2, {U}, {B}]
+      CARD "Voldaren Epicure" #104
+        [static:PermanentType, static:CREATURE, RedCard, static:VAMPIRE, ManaValue=1, {R}]
+        ABILITY "Cast Voldaren Epicure" #160
+          [ManaValue=1, {R}]
+      CARD "Brainstorm" #299
+        [static:INSTANT, BlueCard, ManaValue=1, {U}]
+        ABILITY "Cast Brainstorm" #169
+          [ManaValue=1, {U}, DrawCards { player: Controller, count: 3 }, PutCardsFromHandOnLibraryTop { player: Controller, count: 2 }]
+      CARD "Guardian of the Guildpact" #180
+        [static:PermanentType, static:CREATURE, WhiteCard, static:SPIRIT, ManaValue=4, {3}, {W}]
+        ABILITY "protection from monocolored" #167
+        ABILITY "Cast Guardian of the Guildpact" #291
+          [ManaValue=4, {3}, {W}]
+      CARD "The Modern Age" #113
+        [static:PermanentType, static:ENCHANTMENT, BlueCard, static:SAGA, ManaValue=2, {1}, {U}]
+        ABILITY "saga" #131
+          [saga:DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };TransformSagaSource]
+        ABILITY "transform_face" #277
+          [transform_face:Vector Glider]
+        ABILITY "Cast The Modern Age" #150
+          [ManaValue=2, {1}, {U}]
+      CARD "Squadron Hawk" #308
+        [static:PermanentType, static:CREATURE, WhiteCard, static:BIRD, ManaValue=2, {1}, {W}]
+        (see ABILITY "flying" #141)
+        ABILITY "Cast Squadron Hawk" #76
+          [ManaValue=2, {1}, {W}]
+      CARD "Outlaw Medic" #182
+        [static:PermanentType, static:CREATURE, WhiteCard, static:HUMAN, static:ROGUE, ManaValue=2, {1}, {W}]
+        (see ABILITY "lifelink" #342)
+        ABILITY "Cast Outlaw Medic" #293
+          [ManaValue=2, {1}, {W}]
+      CARD "Squadron Hawk" #176
+        [static:PermanentType, static:CREATURE, WhiteCard, static:BIRD, ManaValue=2, {1}, {W}]
+        (see ABILITY "flying" #141)
+        ABILITY "Cast Squadron Hawk" #248
+          [ManaValue=2, {1}, {W}]
+  PLAYER "PlayerB" #56
+    [IsActivePlayer, IsDecisionPlayer, LifeTotal=15, CanPlayLand, LibrarySize=36, GreenMana, RedMana, BlueMana, WhiteMana, BlackMana, ColorlessMana, HandSize=3, SpellsCastThisTurn=1, LifeGainedThisTurn, LifeLostThisTurn, TokensCreatedThisTurn]
+    -TARGET@1-> PLAYER "PlayerA" #72  <== candidate [1]
+      [LifeTotal=17, LibrarySize=40, GreenMana, RedMana, BlueMana, WhiteMana, BlackMana, ColorlessMana, HandSize=7, SpellsCastThisTurn, LifeGainedThisTurn, LifeLostThisTurn, TokensCreatedThisTurn]
+      ABILITY "PassAbility" #175
+      ZONE "Graveyard" #188
+        [GraveyardSize]
+      ZONE "Hand" #28
+        CARD "Fiery Temper" #241
+          [static:INSTANT, RedCard, ManaValue=3, {1}, {R}]
+          ABILITY "madness_cost" #134
+            [madness_cost:{R}]
+          ABILITY "Cast Fiery Temper" #294
+            [ManaValue=3, {1}, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 3 }]
+        CARD "Guttersnipe" #313
+          [static:PermanentType, static:CREATURE, RedCard, static:GOBLIN, static:SHAMAN, ManaValue=3, {2}, {R}]
+          ABILITY "Cast Guttersnipe" #168
+            [ManaValue=3, {2}, {R}]
+        CARD "Highway Robbery" #340
+          [static:SORCERY, RedCard, ManaValue=2, {1}, {R}]
+          ABILITY "Cast Highway Robbery" #280
+            [ManaValue=2, {1}, {R}, MayPayCostThen { discard: 1, sacrifice_lands: 1, return_permanent: None, then: DrawCards { player: Controller, count: 2 }, otherwise: None }]
+          ABILITY "Plot {1}{R}" #230
+            [ManaValue=2, {1}, {R}]
+        CARD "Voldaren Epicure" #302
+          [static:PermanentType, static:CREATURE, RedCard, static:VAMPIRE, ManaValue=1, {R}]
+          ABILITY "Cast Voldaren Epicure" #108
+            [ManaValue=1, {R}]
+        CARD "Fiery Temper" #328
+          [static:INSTANT, RedCard, ManaValue=3, {1}, {R}]
+          ABILITY "madness_cost" #133
+            [madness_cost:{R}]
+          ABILITY "Cast Fiery Temper" #252
+            [ManaValue=3, {1}, {R}, Target:AnyTarget, DealDamage { target: Target(0), amount: 3 }]
+        CARD "Sneaky Snacker" #152
+          [static:PermanentType, static:CREATURE, BlackCard, BlueCard, MultiColored, static:FAERIE, static:ROGUE, ManaValue=2, {U}, {B}]
+          (see ABILITY "flying" #141)
+          ABILITY "Cast Sneaky Snacker" #272
+            [ManaValue=2, {U}, {B}]
+        CARD "Guttersnipe" #268
+          [static:PermanentType, static:CREATURE, RedCard, static:GOBLIN, static:SHAMAN, ManaValue=3, {2}, {R}]
+          ABILITY "Cast Guttersnipe" #92
+            [ManaValue=3, {2}, {R}]
+      ZONE "CommandZone" #320
+      ZONE "Battlefield" #278
+        [BattlefieldSize=1]
+        PERMANENT "Mountain" #283
+          [static:Mountain, static:PermanentType, LAND, static:ColorlessCard, MOUNTAIN, ManaValue, Tapped]
+          ABILITY "{T}: Add {R}." #341
+            [{T}, ManaAbility]
+          ABILITY "Play Mountain" #123
+    (see ABILITY "PassAbility" #175)
+    ZONE "Graveyard" #97
+      [GraveyardSize=1]
+      CARD "Thraben Charm" #194
+        [static:INSTANT, WhiteCard, ManaValue=2, {1}, {W}]
+        ABILITY "Cast Thraben Charm" #181
+          [ManaValue=2, {1}, {W}, Target:Creature, DealDamageByControlledCreatureCount { target: Target(0), multiplier: 2 }, Target:EnchantmentPermanent, DestroyObject { object: Target(0) }, Target:UpToTwoPlayers, ExileTargetPlayersGraveyards]
+    ZONE "Hand" #136
+      CARD "Counterspell" #200
+        [static:INSTANT, BlueCard, ManaValue=2, {U}]
+        ABILITY "Cast Counterspell" #177
+          [ManaValue=2, {U}, Target:AnySpellOnStack, Conditional { cond: TargetInZone(0, Stack), then: MoveObject { object: Target(0), to_zone: Graveyard }, else_: Sequence([]) }]
+      CARD "Heap Gate" #310
+        [static:PermanentType, static:LAND, ColorlessCard, static:GATE, ManaValue]
+        ABILITY "Play Heap Gate" #196
+      CARD "Spell Pierce" #321
+        [static:INSTANT, BlueCard, ManaValue=1, {U}]
+        ABILITY "Cast Spell Pierce" #170
+          [ManaValue=1, {U}, Target:NoncreatureSpellOnStack, CounterTargetUnlessPaysGeneric { target: Target(0), generic: 2 }]
+    ZONE "CommandZone" #48
+    ZONE "Battlefield" #51
+      [BattlefieldSize=11]
+      PERMANENT "Basilisk Gate" #251
+        [static:Basilisk Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "{T}: Add {C}." #121
+          [{T}, ManaAbility]
+        ABILITY "Basilisk Gate#activated0" #232
+          [ManaValue=2, {2}, {T}, Target:Creature, PumpTargetByControlledSubtypeCount { target: Target(0), subtype: Gate }, ActivateAsSorcery]
+        ABILITY "Play Basilisk Gate" #122
+      PERMANENT "Island" #219
+        [static:Island, static:PermanentType, LAND, static:ColorlessCard, ISLAND, ManaValue, Tapped]
+        ABILITY "{T}: Add {U}." #201
+          [{T}, ManaAbility]
+        ABILITY "Play Island" #311
+      PERMANENT "Sea Gate" #63
+        [static:Sea Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "as_enters_choose_color_other_than" #1
+          [as_enters_choose_color_other_than:U]
+        ABILITY "enters_battlefield_tapped" #62
+          [enters_battlefield_tapped:]
+        ABILITY "{T}: Add {U}." #318
+          [{T}, ManaAbility]
+        ABILITY "{T}: Add {B}." #61
+          [{T}, ManaAbility]
+        ABILITY "Play Sea Gate" #287
+      PERMANENT "Citadel Gate" #99
+        [static:Citadel Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "as_enters_choose_color_other_than" #214
+          [as_enters_choose_color_other_than:W]
+        ABILITY "enters_battlefield_tapped" #343
+          [enters_battlefield_tapped:]
+        ABILITY "{T}: Add {W}." #267
+          [{T}, ManaAbility]
+        ABILITY "{T}: Add {U}." #300
+          [{T}, ManaAbility]
+        ABILITY "Play Citadel Gate" #101
+      PERMANENT "Citadel Gate" #50
+        [static:Citadel Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "as_enters_choose_color_other_than" #85
+          [as_enters_choose_color_other_than:W]
+        ABILITY "enters_battlefield_tapped" #64
+          [enters_battlefield_tapped:]
+        ABILITY "{T}: Add {W}." #44
+          [{T}, ManaAbility]
+        ABILITY "{T}: Add {G}." #35
+          [{T}, ManaAbility]
+        ABILITY "Play Citadel Gate" #54
+      PERMANENT "Basilisk Gate" #6
+        [static:Basilisk Gate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue]
+        ABILITY "{T}: Add {C}." #279
+          [{T}, ManaAbility, CanActivate]
+        ABILITY "Basilisk Gate#activated0" #225
+          [ManaValue=2, {2}, {T}, Target:Creature, PumpTargetByControlledSubtypeCount { target: Target(0), subtype: Gate }, ActivateAsSorcery]
+        ABILITY "Play Basilisk Gate" #309
+      PERMANENT "Vector Glider" #86
+        [static:PermanentType, ENCHANTMENT, CREATURE, static:BlueCard, SPIRIT, ManaValue=2, {1}, {U}, static:The Modern Age, CanAttack, CanBlock, PassedInCombat, Attacking, Damage, Power=2, Toughness=3]
+        (see ABILITY "flying" #141)
+        ABILITY "saga" #36
+          [saga:DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };TransformSagaSource]
+        ABILITY "transform_face" #80
+          [transform_face:Vector Glider]
+        ABILITY "Cast The Modern Age" #197
+          [ManaValue=2, {1}, {U}]
+        -defender-> (see PLAYER "PlayerA" #72)  <== candidate [1]
+      PERMANENT "Sacred Cat" #227
+        [static:PermanentType, CREATURE, static:WhiteCard, CAT, ZOMBIE, ManaValue, {0}, static:Sacred Cat Embalmed Token, CanAttack, CanBlock, Damage, Power=1, Toughness=1]
+        (see ABILITY "lifelink" #342)
+      PERMANENT "Azorius Guildgate" #276
+        [static:Azorius Guildgate, static:PermanentType, LAND, static:ColorlessCard, GATE, ManaValue, Tapped]
+        ABILITY "enters_battlefield_tapped" #213
+          [enters_battlefield_tapped:]
+        ABILITY "{T}: Add {W}." #322
+          [{T}, ManaAbility]
+        ABILITY "{T}: Add {U}." #52
+          [{T}, ManaAbility]
+        ABILITY "Play Azorius Guildgate" #271
+      PERMANENT "Vector Glider" #53
+        [static:PermanentType, ENCHANTMENT, CREATURE, static:BlueCard, SPIRIT, ManaValue=2, {1}, {U}, static:The Modern Age, CanAttack, CanBlock, Damage, Power=2, Toughness=3]
+        (see ABILITY "flying" #141)
+        ABILITY "saga" #190
+          [saga:DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };DrawCards { player: Controller, count: 1 };DiscardCards { player: Controller, count: 1 };TransformSagaSource]
+        ABILITY "transform_face" #221
+          [transform_face:Vector Glider]
+        ABILITY "Cast The Modern Age" #208
+          [ManaValue=2, {1}, {U}]
+      PERMANENT "Sacred Cat" #186
+        [static:Sacred Cat, static:PermanentType, CREATURE, static:WhiteCard, CAT, ManaValue=1, {W}, CanAttack, CanBlock, Damage, Power=1, Toughness=1]
+        (see ABILITY "lifelink" #342)
+        ABILITY "Cast Sacred Cat" #29
+          [ManaValue=1, {W}]
+        ABILITY "Sacred Cat#activated0" #172
+          [ManaValue=1, {W}, exile {this}, CreateToken { token_def: 148, controller: Controller }, ActivateAsSorcery]
+  (see PLAYER "PlayerA" #72)  <== candidate [1]
+  ZONE "Stack" #138
+    [StackSize]
+  -DecisionSource-> (see PERMANENT "Vector Glider" #53)
+
+candidates (action order):
+  [0] CARD "StopChoosing" #174  <- ChooseAttackerInclusion { actor: P1, attacker: CardStableRefV1 { arena_id: 76, card_db_id: 115, owner: P1, controller: P1, zone: Battlefield, zone_change_count: 5 }, include: false }
+  [1] PLAYER "PlayerA" #72  <- ChooseAttackerInclusion { actor: P1, attacker: CardStableRefV1 { arena_id: 76, card_db_id: 115, owner: P1, controller: P1, zone: Battlefield, zone_change_count: 5 }, include: true }
+
+344 nodes, 798 edges
