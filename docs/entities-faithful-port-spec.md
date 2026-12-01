@@ -135,8 +135,8 @@ XMage clears these sequences when the action completes. The kernel's pending con
 | ChooseAttackerInclusion (kernel: "attack with X?") | CHOOSE_TARGET, source = X | {opponent PLAYER, StopChoosing}. That's XMage's per-attacker defender choice: no planeswalkers or battles in these decks |
 | ChooseBlockerInclusion (kernel: "for attacker A, block with B?") | CHOOSE_TARGET | see question 1 |
 | ChooseEffectBoolean, ChooseOptionalCostUse, ChooseMadnessCast, ChooseKicker | CHOOSE_USE | UseFalse / UseTrue |
-| ChooseCastMode, ChooseSpellMode, ChooseEffectOption, ChooseEffectColor, ChooseOptionalCostWhich, ChooseSpellCopyPayment | MAKE_CHOICE / CHOOSE_NUM | XMage has no network head for these (question 2) |
-| ChooseEffectNumber | CHOOSE_NUM | no head (question 2) |
+| ChooseCastMode, ChooseSpellMode, ChooseEffectOption, ChooseEffectColor, ChooseOptionalCostWhich, ChooseSpellCopyPayment | MAKE_CHOICE (ROOT leaf) | one ABILITY node per option, as in Jack's action list, under the decision's source object (else under the deciding player). Its leaves: the option kind, plus the option's value (mode index, color name, cost name). Scored by the **priority** head (Will, 2026-12-01: this fills a gap in the XMage encoder) |
+| ChooseEffectNumber | CHOOSE_NUM (ROOT leaf) | one ABILITY node per number, with a numeric leaf for its value; priority head |
 | OrderTriggers | none: XMage always takes the first trigger | first trigger, no decision recorded |
 
 A single legal option is taken without a recorded decision, as XMage skips one-option choices.
@@ -197,7 +197,6 @@ cap was my fix to my port, not part of your net.
    "which attacker does B block?", over all attackers plus StopChoosing. Shall I change the kernel's blocking
    decision to XMage's order, which changes the engine for this arm only? Or keep the kernel's order, shown as a
    target choice with source B over {A, StopChoosing}?
-2. **Decisions XMage gives no head:** modes, options, colors, numbers. XMage's MCTS uses uniform priors there, but
-   reinforcement learning needs a policy. Uniform random (faithful: nothing learned), or add MageZero-style heads?
+2. ~~Decisions XMage gives no head~~ **Settled:** each option is an ABILITY node, scored by the priority head (§3).
 3. **Life gained, life lost and tokens created this turn:** may I add exact per-turn counters to the kernel? They
    change no rules.
