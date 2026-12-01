@@ -362,10 +362,22 @@ Tests (`test_entities_compare_v1.py`, against a stub collector):
 
 All nine comparison and launcher unit tests passed. The switch-back regression passes, and the launcher passes the recipe from the hash-checked source to parity on resume. I verified the parity argument in source without running CUDA. The original in-place rewrite is fixed. The wrong-panel test preserves all pinned bytes, and the resume test recovers the published scores.
 
-### Open · Medium · Interrupted cleanup leaves a broken active receipt
+### Fixed · Medium · Interrupted cleanup leaves a broken active receipt
 
 Using the three-game collector fixture, I interrupted the second trajectory deletion and called `seat_trajectories` again. It returned all three scores, but `verified(collection.json)` returned false because the first game had been deleted. The early return on a valid score file skips unfinished cleanup. Preserve the parity fixture first, retire the receipt before deleting any pinned file, and resume pending deletions idempotently when loading published scores. Test interruption after the first deletion and verify that retry finishes cleanup. [Score reuse and retirement](https://github.com/WillWroble/mtg-kernel/blob/891f81a2dd/python/tools/entities_compare_v1.py#L212-L249)
 
-### Open · High · Scoring loads a full seat of detailed games into memory
+### Fixed · High · Scoring loads a full seat of detailed games into memory
 
 The list comprehension retains all 972 decoded trajectories for a seat until after validation. At the documented megabytes per game, the raw input alone is on the order of gigabytes, and Python also allocates objects for the decoded rows. This can exhaust memory after collection succeeds and repeat on resume. Verify the hash, decode, check the opponent, and retain only episode and terminal for each file in turn. Publish after all IDs and pins pass. Check peak memory on a representative seat. This finding is based on the allocation lifetime in source. [Trajectory loading](https://github.com/WillWroble/mtg-kernel/blob/891f81a2dd/python/tools/entities_compare_v1.py#L227-L237)
+
+Fix (this commit), for both findings:
+
+- **Interrupted cleanup:** retirement (`retire`) now renames the receipt to `collection.retired.json` *before* any game
+  is deleted, then deletes the games it pins, ignoring ones already gone. It runs again whenever published scores are
+  reused, so an interrupted retirement finishes on resume. The parity game is copied before retirement starts.
+  Test: interrupting the second deletion leaves no active receipt; the retry returns the scores without collecting
+  again and deletes the remaining games.
+- **Memory:** each game is read, checked against its pinned SHA-256 and the opponent, reduced to episode and terminal,
+  and dropped before the next is read. The scores are published only after every pin and the panel's IDs pass. Peak
+  traced memory on a synthetic seat of 100 games of 2.5 MB each (250 MB): 21 MB.
+

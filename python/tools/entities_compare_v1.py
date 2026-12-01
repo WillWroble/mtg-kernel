@@ -213,6 +213,7 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
     if scored_path.exists():
         games = scored_games(scored_path, learner, opponent, expected)
         if games is not None:
+            retire(out)
             return games
         set_aside(out, "other-pair")
     elif out.exists() and not receipt_path.exists():
@@ -227,23 +228,38 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
         subprocess.run([str(binary), str(path)], check=True)
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     pins = receipt["trajectories"]
-    trajectories = [json.loads(Path(pin["path"]).read_text(encoding="utf-8")) for pin in pins]
-    ids = sorted(trajectory["episode"]["id"] for trajectory in trajectories)
-    if (receipt.get("complete") is not True or ids != expected or not verified(receipt_path)
-            or not same_pair(out, learner, opponent)):
+    games = []  # one full game in memory at a time
+    for pin in pins:
+        data = Path(pin["path"]).read_bytes()
+        trajectory = json.loads(data)
+        if hashlib.sha256(data).hexdigest() != pin["sha256"] or trajectory["episode"].get("opponent") != opponent:
+            raise SystemExit(f"seat {seat}: {pin['path']} does not match its receipt or this opponent")
+        games.append({k: trajectory[k] for k in SCORED_KEYS})
+        del data, trajectory
+    ids = sorted(game["episode"]["id"] for game in games)
+    if receipt.get("complete") is not True or ids != expected or receipt.get("source") != learner:
         raise SystemExit(f"seat {seat}: the collection is not exactly its {len(expected)}-case panel")
-    games = [{k: trajectory[k] for k in SCORED_KEYS} for trajectory in trajectories]
-    publish(scored_path, {"source": learner, "opponent": opponent, "games": games, "sha256": games_sha256(games)})
     # One full game stays, for the launcher's PyTorch/Rust parity check.
     keep = root.parent / "parity-game.json"
     if seat == 0 and not keep.exists():
         partial = keep.with_name(keep.name + ".partial")
         shutil.copyfile(pins[0]["path"], partial)
         os.replace(partial, keep)
-    for pin in pins:
-        Path(pin["path"]).unlink()
-    receipt_path.rename(out / "collection.retired.json")
+    publish(scored_path, {"source": learner, "opponent": opponent, "games": games, "sha256": games_sha256(games)})
+    retire(out)
     return games
+
+
+def retire(out: Path) -> None:
+    """Retires a published seat's full collection: the receipt is renamed
+    first, so no active receipt pins a missing file, then its games are
+    deleted. Idempotent, so an interrupted retirement finishes on resume."""
+    active, retired = out / "collection.json", out / "collection.retired.json"
+    if active.exists():
+        active.rename(retired)
+    if retired.exists():
+        for pin in json.loads(retired.read_text(encoding="utf-8"))["trajectories"]:
+            Path(pin["path"]).unlink(missing_ok=True)
 
 
 SCORED_KEYS = ("episode", "terminal")

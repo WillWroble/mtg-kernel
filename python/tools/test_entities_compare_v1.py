@@ -69,6 +69,23 @@ class SeatTrajectoriesTests(unittest.TestCase):
         with mock.patch.object(compare.subprocess, "run", side_effect=AssertionError("collected again")):
             self.assertEqual(self.seat(), first)
 
+    def test_an_interrupted_retirement_finishes_on_resume(self):
+        real_unlink, calls = Path.unlink, []
+
+        def failing_unlink(path, missing_ok=False):
+            calls.append(path)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", failing_unlink), self.assertRaises(KeyboardInterrupt):
+            self.seat()
+        out = self.root / "seat-0"
+        self.assertFalse((out / "collection.json").exists())  # never an active receipt with a missing pin
+        with mock.patch.object(compare.subprocess, "run", side_effect=AssertionError("collected again")):
+            self.assertEqual(len(self.seat()), len(IDS))
+        self.assertFalse(list(out.glob("episode-*.json")))
+
     def test_a_tampered_score_file_is_set_aside_and_collected_again(self):
         first = self.seat()
         scored = self.root / "seat-0" / "scored.json"
