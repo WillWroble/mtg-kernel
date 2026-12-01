@@ -132,8 +132,8 @@ XMage clears these sequences when the action completes. The kernel's pending con
 |---|---|---|
 | Pass, PlayLand, CastSpell, PlotSpell, ActivateAbility, ActivateManaAbility | PRIORITY | the matching ABILITY nodes, including the Pass node |
 | ChooseTarget, ChooseCostTarget, ChooseEffectTarget, ChooseSpellCopyRetarget, Discard | CHOOSE_TARGET | the target entities (objects or players); `StopChoosing` when the minimum is met (FinishTargetSelection / FinishEffectSelection) |
-| ChooseAttackerInclusion (kernel: "attack with X?") | CHOOSE_TARGET, source = X | {opponent PLAYER, StopChoosing}. That's XMage's per-attacker defender choice: no planeswalkers or battles in these decks |
-| ChooseBlockerInclusion (kernel: "for attacker A, block with B?") | CHOOSE_TARGET | see question 1 |
+| Attack (new standard, §7): "which defender does X attack?" | CHOOSE_TARGET, source = X | the defenders X can attack (PLAYER, planeswalkers, battles), plus StopChoosing |
+| Block (new standard, §7): "which attacker does B block?" | CHOOSE_TARGET, source = B | the attackers B can block, plus StopChoosing |
 | ChooseEffectBoolean, ChooseOptionalCostUse, ChooseMadnessCast, ChooseKicker | CHOOSE_USE | UseFalse / UseTrue |
 | ChooseCastMode, ChooseSpellMode, ChooseEffectOption, ChooseEffectColor, ChooseOptionalCostWhich, ChooseSpellCopyPayment | MAKE_CHOICE (ROOT leaf) | one ABILITY node per option, as in Jack's action list, under the decision's source object (else under the deciding player). Its leaves: the option kind, plus the option's value (mode index, color name, cost name). Scored by the **priority** head (Will, 2026-12-01: this fills a gap in the XMage encoder) |
 | ChooseEffectNumber | CHOOSE_NUM (ROOT leaf) | one ABILITY node per number, with a numeric leaf for its value; priority head |
@@ -193,9 +193,15 @@ cap was my fix to my port, not part of your net.
 
 ## 7. Decisions (Will, 2026-12-01)
 
-1. **Blocks, blocker by blocker, as the kernel's standard:** for each possible blocker, a CHOOSE_TARGET over the
-   attackers it can block, plus StopChoosing ("no block"). This replaces the kernel's attacker-by-attacker inclusion
-   questions for every player, so net-8 also restarts from block 1 on the new block decisions.
+1. **XMage combat as the kernel's standard** for new runs (Will: "I did combat a lot better"), for both arms, so
+   net-8 also restarts from block 1:
+   - **Attacks:** one decision per eligible attacker, sorted by id: which defender (the player, a planeswalker or a
+     battle) it attacks, or none (StopChoosing). This is XMage's `selectAttackersOneAtATime`.
+   - **Blocks:** one decision per possible blocker, sorted by id: which attacker it blocks, or none. This is
+     `selectBlockersOneAtATime`.
+   - Only options that can still finish as a legal declaration are offered.
+   - It's built in the kernel's policy layer. The engine's rules and the reference-game replays are unchanged.
+   - Saved runs, whose configs lack the new field, keep the old order, so they can still resume.
 2. **Choose decisions with no XMage head:** each option is an ABILITY node, scored by the priority head (§3).
 3. **Per-turn counters:** exact life gained, life lost and tokens created this turn are added to the kernel's state.
    They change no rules.
