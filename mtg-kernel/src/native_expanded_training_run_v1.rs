@@ -748,6 +748,7 @@ impl NativeExpandedTrainingRunV1 {
         check(
             self.preparation_workers > 1
                 || self.initial_source.e_learner.is_some()
+                || self.initial_source.x_learner.is_some()
                 || remote_net8_v1()
                 || self.max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
@@ -778,7 +779,10 @@ impl NativeExpandedTrainingRunV1 {
         // The wide learner (`w_learner_v1`, net-8w128): the ordinary CPU GAE
         // update and collection under the platform libm, without EX1/W5 or a
         // record envelope; its own update and loader refuse the rest too.
-        if self.initial_source.w_learner.is_some() || self.initial_source.e_learner.is_some() {
+        if self.initial_source.w_learner.is_some()
+            || self.initial_source.e_learner.is_some()
+            || self.initial_source.x_learner.is_some()
+        {
             check(
                 self.initial_source.s_learner.is_none()
                     && self.training_math.is_platform_libm()
@@ -1015,6 +1019,7 @@ fn validate_source_paths(source: &ExpandedModelSourceV1) -> Result<(), String> {
         .chain(source.s_learner.iter().map(|member| &member.initial))
         .chain(source.w_learner.iter().map(|member| &member.initial))
         .chain(source.e_learner.iter().map(|member| &member.initial))
+        .chain(source.x_learner.iter().map(|member| &member.initial))
     {
         check(
             pin.path.is_absolute()
@@ -1681,6 +1686,7 @@ pub(crate) fn validate_update(
     // And a wide checkpoint (`w_learner_v1`).
     crate::expanded_deck_training_v1::w_learner_v1::validate_update_loss_v1(&next, loss_selection)?;
     crate::expanded_deck_training_v1::e_learner_v1::validate_update_loss_v1(&next, loss_selection)?;
+    crate::expanded_deck_training_v1::x_learner_v1::validate_update_loss_v1(&next, loss_selection)?;
     check(
         after.adam_step
             == before
@@ -4566,6 +4572,7 @@ mod tests {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         let list = |id: &str| {
             let registration =
@@ -4777,6 +4784,7 @@ mod tests {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         london(&mut v8);
         // The RT1 chains' parallel collection and ordered update preparation.
@@ -6174,6 +6182,7 @@ mod tests {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         let note =
             |source: &ExpandedModelSourceV1| start_checkpoint_engine_note_v1(source, &engine);

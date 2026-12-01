@@ -228,13 +228,9 @@ fn decode_pinned_v1(pin: &PinnedFileV1) -> Result<(TrainStateV1, String), String
     Ok((state, sha))
 }
 
-/// Loads `source`'s shell, train state and checkpoint record. With `inputs`,
-/// the record must bind exactly those trajectories and scalars.
-pub(super) fn load_e_v1(
-    source: &ExpandedModelSourceV1,
-    inputs: Option<&CheckpointInputExpectationV1<'_>>,
-) -> Result<LoadedEV1, String> {
-    let member = e_member_v1(source)?;
+/// The plain FlatV4 net-8 shell an entities (or x-graph) learner plays on:
+/// its encoder, samplers and RNG streams, under the platform libm.
+pub(super) fn load_shell_v1(source: &ExpandedModelSourceV1) -> Result<FrozenPlayPolicyV1, String> {
     ensure(
         source.feature_transfer.expected_feature_contract_digest == FEATURE_CONTRACT_DIGEST_V4
             && source.feature_transfer.expected_feature_encoding_digest == FEATURE_ENCODING_DIGEST_V4,
@@ -246,11 +242,26 @@ pub(super) fn load_e_v1(
         probe.get("schema").and_then(Value::as_str) == Some(super::fresh_initialization_source::SOURCE_SCHEMA),
         "an entities learner's shell is a fresh-initialization (FlatV4) import",
     )?;
-    let mut policy = super::load_ordinary_policy_v1(source, &bytes)?;
+    let policy = super::load_ordinary_policy_v1(source, &bytes)?;
     ensure(
         policy.feature_identity_v1() == FRESH_FEATURE_IDENTITY_V4 && policy.input_contract_v1().is_none(),
         "an entities learner's shell must load with the plain FlatV4 identity",
     )?;
+    ensure(
+        policy.training_math_v1().is_platform_libm(),
+        "an entities learner runs under the platform libm only",
+    )?;
+    Ok(policy)
+}
+
+/// Loads `source`'s shell, train state and checkpoint record. With `inputs`,
+/// the record must bind exactly those trajectories and scalars.
+pub(super) fn load_e_v1(
+    source: &ExpandedModelSourceV1,
+    inputs: Option<&CheckpointInputExpectationV1<'_>>,
+) -> Result<LoadedEV1, String> {
+    let member = e_member_v1(source)?;
+    let mut policy = load_shell_v1(source)?;
     let (state, state_sha256, checkpoint) = match &source.checkpoint {
         None => {
             let (state, sha) = decode_pinned_v1(&member.initial)?;
@@ -283,10 +294,6 @@ pub(super) fn load_e_v1(
             (state, sha, Some(record))
         }
     };
-    ensure(
-        policy.training_math_v1().is_platform_libm(),
-        "an entities learner runs under the platform libm only",
-    )?;
     let mut model = state.model.clone();
     #[cfg(unix)]
     if crate::entities_remote_v1::remote_scoring_v1() {
@@ -351,7 +358,7 @@ pub(crate) fn validate_update_loss_v1(
     )
 }
 
-fn gae_settings_v1(loss_selection: &ExpandedLossSelectionV1) -> Result<(f32, f32), String> {
+pub(super) fn gae_settings_v1(loss_selection: &ExpandedLossSelectionV1) -> Result<(f32, f32), String> {
     let ExpandedLossSelectionV1::GaeAdvantageValueV1 { gamma, lambda, entropy_coefficient, pregame_advantage } =
         loss_selection
     else {
@@ -379,7 +386,7 @@ pub(super) fn collection_learner_v1(
     Ok((loaded.policy, ExpandedSeatBehaviorV1 { source: source.clone(), identity }, state_hash))
 }
 
-fn refuse_unsupported_v1(inputs: &WUpdateInputsV1) -> Result<(f32, f32), String> {
+pub(super) fn refuse_unsupported_v1(inputs: &WUpdateInputsV1) -> Result<(f32, f32), String> {
     let u = &inputs.unsupported;
     ensure(
         !(u.line_b || u.e_supported || u.soft_q || u.search_targets || u.ex1 || u.verified_replay),
@@ -394,6 +401,83 @@ fn refuse_unsupported_v1(inputs: &WUpdateInputsV1) -> Result<(f32, f32), String>
          record format v1",
     )?;
     gae_settings_v1(&inputs.loss_selection)
+}
+
+/// Reads and checks an update's trajectory batch: distinct files within
+/// `max_batch_bytes`, distinct episodes, each collected by the state
+/// `before` on `policy`'s shell under `training_math`.
+pub(super) fn read_learner_batch_v1(
+    trajectories: &[PinnedFileV1],
+    max_batch_bytes: u64,
+    before: &str,
+    policy: &FrozenPlayPolicyV1,
+    training_math: TrainingMathV1,
+) -> Result<Vec<super::ExpandedTrajectoryV1>, String> {
+    let mut hashes = BTreeSet::new();
+    let mut total_bytes = 0u64;
+    for pin in trajectories {
+        ensure(hashes.insert(&pin.sha256), "duplicate trajectory bytes")?;
+        total_bytes = total_bytes
+            .checked_add(fs::metadata(&pin.path).map_err(err)?.len())
+            .ok_or("batch size overflow")?;
+        if total_bytes > max_batch_bytes {
+            return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
+        }
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    // The batch reader accepts at most 32 workers.
+    let episodes = read_trajectory_batch_bounded_v1(trajectories, workers.min(32), max_batch_bytes)?;
+    let mut ids = BTreeSet::new();
+    for episode in &episodes {
+        validate_trajectory(episode)?;
+        ensure(
+            episode.episode.london_keep_offset.is_none() && episode.search_played.is_none(),
+            "an entities learner refuses the London keep offset and search-played rows",
+        )?;
+        ensure(ids.insert(episode.episode.id.clone()), "duplicate episode id")?;
+        ensure(
+            episode.behavior_state_sha256 == before,
+            "stale trajectory: behavior optimizer/model state differs",
+        )?;
+        ensure(episode.source_import == *policy.identity_v1(), "trajectory source import differs")?;
+        ensure(episode.training_math == training_math, "trajectory training math differs")?;
+        ensure(episode.input_contract.is_none(), "an entities learner refuses the no-state-digest contract")?;
+    }
+    Ok(episodes)
+}
+
+/// The learner's groups of `episodes` read from their saved rows, and their
+/// GAE targets with the collected values as the baselines.
+pub(super) fn saved_gae_groups_v1(
+    episodes: &[super::ExpandedTrajectoryV1],
+    preparation_workers: Option<usize>,
+    gamma: f32,
+    lambda: f32,
+) -> Result<(Vec<super::LearnerTensorGroupV1<'_>>, super::GaeTargetsV1), String> {
+    // No replay. A prepared run would expect the replay's preparation
+    // telemetry, so the arm runs serial updates (preparation workers 1).
+    ensure(
+        // Some(1) is a serial update sent as a prepared command, which is
+        // how a raised trajectory bound reaches it.
+        matches!(preparation_workers, None | Some(1)),
+        "an entities update replays nothing: run it with preparation_workers 1",
+    )?;
+    let mut tensor_groups = Vec::new();
+    for (ordinal, episode) in episodes.iter().enumerate() {
+        tensor_groups.extend(super::saved_learner_groups_v1(ordinal, episode)?);
+    }
+    ensure(!tensor_groups.is_empty(), "no learner decisions")?;
+    let values = tensor_groups
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, rows))| {
+            rows.first().map(|(row, _)| f32::from_bits(row.value)).ok_or(format!("gae group {i} has no substeps"))
+        })
+        .collect::<Result<Vec<f32>, String>>()?;
+    let returns: Vec<i8> = tensor_groups.iter().map(|g| g.0).collect();
+    let ordinals: Vec<usize> = tensor_groups.iter().map(|g| g.1).collect();
+    let gae = compute_gae_targets_of_values_v1(&values, &returns, &ordinals, gamma, lambda)?;
+    Ok((tensor_groups, gae))
 }
 
 /// The entities update (see the module documentation). The caller has
@@ -421,64 +505,13 @@ pub(super) fn execute_e_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         )?;
     }
     let LoadedEV1 { policy, mut state, state_sha256: before, .. } = loaded;
-    let mut hashes = BTreeSet::new();
-    let mut total_bytes = 0u64;
-    for pin in &trajectories {
-        ensure(hashes.insert(&pin.sha256), "duplicate trajectory bytes")?;
-        total_bytes = total_bytes
-            .checked_add(fs::metadata(&pin.path).map_err(err)?.len())
-            .ok_or("batch size overflow")?;
-        if total_bytes > max_batch_bytes {
-            return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
-        }
-    }
+    // The gradient uses every core.
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    // The batch reader accepts at most 32 workers; the gradient uses every core.
-    let episodes = read_trajectory_batch_bounded_v1(&trajectories, workers.min(32), max_batch_bytes)?;
-    let mut ids = BTreeSet::new();
-    for episode in &episodes {
-        validate_trajectory(episode)?;
-        ensure(
-            episode.episode.london_keep_offset.is_none() && episode.search_played.is_none(),
-            "an entities learner refuses the London keep offset and search-played rows",
-        )?;
-        ensure(ids.insert(episode.episode.id.clone()), "duplicate episode id")?;
-        ensure(
-            episode.behavior_state_sha256 == before,
-            "stale trajectory: behavior optimizer/model state differs",
-        )?;
-        ensure(episode.source_import == *policy.identity_v1(), "trajectory source import differs")?;
-        ensure(episode.training_math == training_math, "trajectory training math differs")?;
-        ensure(episode.input_contract.is_none(), "an entities learner refuses the no-state-digest contract")?;
-    }
+    let episodes = read_learner_batch_v1(&trajectories, max_batch_bytes, &before, &policy, training_math)?;
     let input_read_seconds = started.elapsed().as_secs_f64();
 
-    // No replay: the learner's groups come from the saved rows, and the
-    // collected values are the GAE baselines. A prepared run would expect the
-    // replay's preparation telemetry, so the entities arm runs serial updates
-    // (preparation workers 1); the gradient still uses every core.
-    ensure(
-        // Some(1) is a serial update sent as a prepared command, which is
-        // how a raised trajectory bound reaches it.
-        matches!(preparation_workers, None | Some(1)),
-        "an entities update replays nothing: run it with preparation_workers 1",
-    )?;
     let replay_started = std::time::Instant::now();
-    let mut tensor_groups = Vec::new();
-    for (ordinal, episode) in episodes.iter().enumerate() {
-        tensor_groups.extend(super::saved_learner_groups_v1(ordinal, episode)?);
-    }
-    ensure(!tensor_groups.is_empty(), "no learner decisions")?;
-    let values = tensor_groups
-        .iter()
-        .enumerate()
-        .map(|(i, (_, _, rows))| {
-            rows.first().map(|(row, _)| f32::from_bits(row.value)).ok_or(format!("gae group {i} has no substeps"))
-        })
-        .collect::<Result<Vec<f32>, String>>()?;
-    let returns: Vec<i8> = tensor_groups.iter().map(|g| g.0).collect();
-    let ordinals: Vec<usize> = tensor_groups.iter().map(|g| g.1).collect();
-    let gae = compute_gae_targets_of_values_v1(&values, &returns, &ordinals, gamma, lambda)?;
+    let (tensor_groups, gae) = saved_gae_groups_v1(&episodes, preparation_workers, gamma, lambda)?;
     // Every group's graphs, on every core (a wide update has tens of
     // thousands of rows), in group order.
     let chunk = tensor_groups.len().div_ceil(workers.max(1)).max(1);

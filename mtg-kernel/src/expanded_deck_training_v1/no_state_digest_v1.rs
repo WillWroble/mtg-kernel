@@ -596,6 +596,7 @@ pub(super) fn load_v1(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let (mut policy, mut identity) = load_expanded_inference_any_math_v1(&base)?;
     install_v1(&mut policy, &conversion, check_enabled_v1())?;
@@ -934,6 +935,7 @@ fn initialize_v1(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let base_bytes = read_pinned_shared_v1(&base.play_import)?;
     ensure(
@@ -1713,6 +1715,7 @@ fn convert_input_contract_v1(
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let source_pin = write_pinned_v1(
         out_dir,

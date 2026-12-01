@@ -30,7 +30,18 @@
 # (as with ENTITIES_GPU=1, scoring there too); net-8 on a second server
 # (MTG_NET8_SERVER, python/tools/entities_gpu_v1/net8.py), which also scores
 # the entities arm's net-8 opponent and the evaluation's net-8.
+#
+# ENTITIES_NET=xgraph (with GPU=1) makes the entities arm the x-graph learner:
+# MageZero's own entity net on XMage graphs (x_learner_v1), playing and
+# training on python/tools/entity_net_gpu_v1/gpu_server.py (MAGEZERO_SRC: a
+# clone of WillWroble/magezero at MAGEZERO_COMMIT next to the repo; socket
+# MTG_XGRAPH_SERVER, log ROOT/xgraph-server.log), and every game of both arms
+# and of the evaluations plays XMage combat (entities_compare_v1.py --learner
+# xgraph). Net-8 keeps its server. Use a new ROOT: its sources.json holds the
+# x-graph source (entities_init_v1 xsources), made by that server.
 set -euo pipefail
+
+MAGEZERO_COMMIT=ee6876b
 
 # shellcheck source=runpod_stop_v1.sh
 source "$(dirname "${BASH_SOURCE[0]}")/runpod_stop_v1.sh"
@@ -145,6 +156,18 @@ workflow() {
     repo=$(cd "$(dirname "$0")/../.." && pwd)
     ARMS=${ARMS:-net8 entities}
     declare -gA ARM_WORKERS ARM_ARGS
+    local xgraph=0 learner=()
+    if [ "${ENTITIES_NET:-entities}" = xgraph ]; then
+        if [ "${GPU:-0}" != 1 ] || [ -n "${ENTITIES_RECIPE:-}" ]; then
+            echo "ENTITIES_NET=xgraph runs with GPU=1 and without ENTITIES_RECIPE" >&2
+            return 2
+        fi
+        xgraph=1
+        learner=(--learner xgraph)
+    elif [ "${ENTITIES_NET:-entities}" != entities ]; then
+        echo "ENTITIES_NET must be entities or xgraph, not $ENTITIES_NET" >&2
+        return 2
+    fi
     if [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
@@ -177,7 +200,7 @@ workflow() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --release --locked -p mtg-kernel \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
-    if [ ! -s "$ROOT/sources.json" ]; then
+    if [ "$xgraph" = 0 ] && [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
         mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
     fi
@@ -194,11 +217,32 @@ workflow() {
         # One server for the entities net; in GPU mode a second one for
         # net-8 (the learner arm's net and the entities arm's net-8 opponent).
         local names=(entities) servers="" name _
+        if [ "$xgraph" = 1 ]; then
+            # MageZero itself, at the commit the server is written against,
+            # then its checks: the preprocessing and heads on hand-built
+            # XMage states, and the server end to end over its socket.
+            local magezero
+            magezero=$(cd "$repo/.." && pwd)/magezero-$MAGEZERO_COMMIT
+            if [ ! -d "$magezero/.git" ]; then
+                rm -rf "$magezero"
+                git clone --quiet https://github.com/WillWroble/magezero "$magezero"
+            fi
+            git -C "$magezero" checkout --quiet "$MAGEZERO_COMMIT"
+            python3 -m pip install --quiet h5py
+            export MAGEZERO_SRC="$magezero/src/magezero"
+            for check in magezero_check server_check; do
+                python3 "python/tools/entity_net_gpu_v1/$check.py" --device cuda > "$ROOT/xgraph-$check.log" 2>&1 || {
+                    echo "the x-graph $check failed; see $ROOT/xgraph-$check.log" >&2
+                    return 1
+                }
+            done
+            names=()
+        fi
         # The entities recipe's PyTorch forward against the Rust one (whose
         # forward scores the evaluations) on a stored game's graphs.
         # The game is the one full game an evaluation keeps
         # (entities_compare_v1.py); the recipe is the active source's.
-        if [ -s "$ROOT/parity-game.json" ]; then
+        if [ "$xgraph" = 0 ] && [ -s "$ROOT/parity-game.json" ]; then
             local recipe
             recipe=$(active_entities_recipe) || return 1
             rm -rf "$ROOT/parity-fixture"
@@ -222,6 +266,13 @@ workflow() {
                 > "$ROOT/$name-server.log" 2>&1 &
             servers="$servers $!"
         done
+        if [ "$xgraph" = 1 ]; then
+            rm -f "$ROOT/xgraph.sock"
+            python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/xgraph.sock" --device cuda \
+                --stats 300 > "$ROOT/xgraph-server.log" 2>&1 &
+            servers="$servers $!"
+            names+=(xgraph)
+        fi
         # shellcheck disable=SC2064 # the PIDs are fixed now
         trap "status=\$?; kill $servers 2> /dev/null || true; wait $servers 2> /dev/null || true; exit \$status" EXIT
         for name in "${names[@]}"; do
@@ -234,9 +285,18 @@ workflow() {
                 return 1
             fi
         done
-        export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
-        if [ "${GPU:-0}" = 1 ]; then
-            export MTG_ENTITIES_REMOTE_SCORE=1 MTG_NET8_SERVER="$ROOT/net8.sock"
+        if [ "$xgraph" = 1 ]; then
+            export MTG_XGRAPH_SERVER="$ROOT/xgraph.sock" MTG_NET8_SERVER="$ROOT/net8.sock"
+            # The sources once, the x-graph container made by its server.
+            if [ ! -s "$ROOT/sources.json" ]; then
+                target/release/entities_init_v1 xsources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
+                mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
+            fi
+        else
+            export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
+            if [ "${GPU:-0}" = 1 ]; then
+                export MTG_ENTITIES_REMOTE_SCORE=1 MTG_NET8_SERVER="$ROOT/net8.sock"
+            fi
         fi
     fi
     local every=${EVAL_EVERY:-$blocks} mark
@@ -247,13 +307,14 @@ workflow() {
     for (( mark = every; mark <= blocks; mark += every )); do
         run_arms python3 python/tools/entities_compare_v1.py run \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
-            --binary target/release/native_expanded_training_run_v1
+            --binary target/release/native_expanded_training_run_v1 "${learner[@]}"
         [ "$ARMS" = "net8 entities" ] || continue
         # Every time: the evaluator reuses seat collections of this exact
         # checkpoint pair and collects again for any other.
         python3 python/tools/entities_compare_v1.py eval \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
-            --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval-block-$(printf %02d "$mark").json"
+            --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval-block-$(printf %02d "$mark").json" \
+            "${learner[@]}"
     done
 }
 

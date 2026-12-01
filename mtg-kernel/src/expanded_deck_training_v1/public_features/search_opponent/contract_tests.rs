@@ -32,6 +32,7 @@ fn g115() -> ExpandedModelSourceV1 {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     }
 }
 

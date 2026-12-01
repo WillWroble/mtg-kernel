@@ -924,6 +924,7 @@ pub fn generate_fixture_v1(config: &GenerateConfigV1) -> Result<Value, String> {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let decks = [deck_list_v1("Affinity")?, deck_list_v1("Terror")?];
     let mut sources = vec![initial_source.clone()];
@@ -2195,6 +2196,7 @@ mod fixture_tests {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         };
         let chain: Vec<_> = (0..2)
             .map(|update| FixtureUpdateV1 {

@@ -1,8 +1,8 @@
 """The MageZero server end to end over its Unix socket, on hand-built
 XMage-shaped states (``magezero_check.sample``): a fresh net is written and
 loaded, scored, trained for a few steps (the vocab grows past MageZero's
-threshold and Adam follows), and the trained container reloads to the same
-scores.
+threshold and Adam follows, its history kept), and the trained container
+reloads to the same scores.
 
     MAGEZERO_SRC=.../src/magezero python server_check.py [--device cuda]
 """
@@ -63,7 +63,7 @@ def main() -> int:
     while not Path(path).exists():
         time.sleep(0.05)
 
-    state = request(path, {"op": "init", "seed": 1, "out": str(tmp / "c0")})["state"]
+    state = fresh = request(path, {"op": "init", "seed": 1, "out": str(tmp / "c0")})["state"]
     raw = (tmp / "c0").read_bytes()
     assert hashlib.sha256(raw).hexdigest() == state
     assert not request(path, {"op": "held", "state": state})["held"]
@@ -100,6 +100,19 @@ def main() -> int:
         again = server.score_batch(other, {"state": state}, packed(states), 256)
     assert np.allclose(again["logits"], after["logits"], atol=1e-5)
     print("the trained container reloads to the same scores")
+
+    # Growing a table keeps Adam's history: the fourth step grows the leaf
+    # table, whose step count then goes on from the first three.
+    model = server.Model(args.device)
+    model.load(fresh, (tmp / "c0").read_bytes())
+    state = fresh
+    for step in range(4):
+        reply = server.train(model, {"state": state, "out": str(tmp / f"g{step}"), "lr": 1e-3,
+                                     "value_coefficient": 0.5, "batch": 3, "rows": rows}, packed(states))
+        state = reply["state"]
+    held = model.get(state)
+    assert reply["leaf_rows"] > 1 and int(held.opt.state[held.net.net.embedding.weight]["step"]) == held.step == 4
+    print("a grown table keeps its Adam step count")
     return 0
 
 

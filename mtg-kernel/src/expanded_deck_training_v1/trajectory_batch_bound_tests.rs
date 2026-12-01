@@ -83,6 +83,7 @@ fn fixture(tag: &str) -> (TempTestDir, ExpandedModelSourceV1, Vec<PinnedFileV1>)
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let decks = [list("Affinity"), list("Terror")];
     let episodes = (0..3u64)
@@ -731,6 +732,7 @@ fn prepared_updates_forward_the_scaled_physical_group_bound() {
                     ..empty_tensor_bits()
                 },
                 sampler_identity: decision_sampler_identity_v1(1).map(str::to_owned),
+                xgraph: None,
             };
             let counts = [32_769, 32_768];
             assert_eq!(counts.iter().sum::<usize>(), HISTORICAL_MAX_GROUPS + 1);
@@ -857,6 +859,7 @@ fn s_verified_prepared_update_forwards_the_scaled_physical_group_bound() {
                 value: value.to_bits(),
                 tensor,
                 sampler_identity: decision_sampler_identity_v1(1).map(str::to_owned),
+                xgraph: None,
             };
             let counts = [32_769, 32_768];
             assert_eq!(counts.iter().sum::<usize>(), HISTORICAL_MAX_GROUPS + 1);
@@ -914,6 +917,7 @@ fn the_prepared_command_keeps_its_wire_bytes_at_the_default_bound() {
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     let default = serde_json::to_string(&prepared(
         &source,

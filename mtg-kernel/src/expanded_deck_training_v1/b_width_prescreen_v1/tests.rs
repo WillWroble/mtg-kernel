@@ -460,6 +460,7 @@ fn fixture_v1(label: &str) -> FixtureV1 {
             s_learner: None,
             w_learner: None,
             e_learner: None,
+            x_learner: None,
         },
     }];
     config.fitting.batch_groups = 8;

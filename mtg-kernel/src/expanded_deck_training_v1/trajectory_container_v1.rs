@@ -465,6 +465,7 @@ fn encode_decisions_body_v1(
     let mut buf = Vec::with_capacity(decisions.len().saturating_mul(256) + 4);
     buf.extend_from_slice(&count.to_le_bytes());
     for d in decisions {
+        ensure(d.xgraph.is_none(), "the binary trajectory container does not carry x-graph rows")?;
         let is_learner = d.actor == learner_seat;
         let include_tensor = if omit_opponent_tensors && !is_learner {
             false
@@ -775,6 +776,7 @@ fn decode_decisions_body_v1(
             value,
             tensor,
             sampler_identity,
+            xgraph: None,
         });
     }
     ensure(

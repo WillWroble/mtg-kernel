@@ -124,5 +124,29 @@ class SeatTrajectoriesTests(unittest.TestCase):
         return str(path)
 
 
+class XGraphModeTests(unittest.TestCase):
+    """--learner xgraph: the x-graph source for the entities arm, XMage combat in every game of both arms."""
+
+    def configs(self, combat):
+        decks = Path(compare.__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
+        return [compare.block_config({"id": arm}, {"id": "net8"}, 1, decks, 1, Path("/tmp/native"), 16,
+                                     combat=combat) for arm in ("net8", "entities")]
+
+    def test_every_episode_of_both_arms_plays_xmage_combat(self):
+        for config in self.configs(compare.combat_decisions("xgraph")):
+            episodes = [e for it in config["iterations"] for e in it["episodes"]]
+            self.assertTrue(episodes)
+            self.assertTrue(all(e["episode"]["combat_decisions"] == "xmage" for e in episodes))
+
+    def test_the_default_comparison_keeps_its_configs(self):
+        for config in self.configs(compare.combat_decisions("entities")):
+            self.assertFalse(any("combat_decisions" in e["episode"] for it in config["iterations"] for e in it["episodes"]))
+
+    def test_sources(self):
+        self.assertEqual(compare.source_key("entities", "xgraph"), "xgraph")
+        self.assertEqual(compare.source_key("net8", "xgraph"), "net8")
+        self.assertEqual(compare.source_key("entities", "entities"), "entities")
+
+
 if __name__ == "__main__":
     unittest.main()

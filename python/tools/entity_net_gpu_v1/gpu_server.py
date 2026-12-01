@@ -80,12 +80,16 @@ class Held:
             opt.load_state_dict(state)
         return opt
 
-    def regrow_optimizer(self) -> None:
+    def moments(self) -> dict:
+        """Adam's state of each parameter, by name: taken before a table
+        grows, since growing replaces the table's tensor."""
+        return {name: self.opt.state.get(p) for name, p in self.net.net.named_parameters()}
+
+    def regrow_optimizer(self, by_name: dict) -> None:
         """After an embedding table grew (a new tensor), Adam keeps every
-        other parameter's moments and the table's existing rows'; the new rows
-        start from zero moments, as a fresh row would."""
-        old = {id(p): self.opt.state.get(p) for p in self.opt.param_groups[0]["params"]}
-        by_name = {name: old.get(id(p)) for name, p in self.net.net.named_parameters()}
+        parameter's moments (``by_name``, taken before the growth) and the
+        table's existing rows'; the new rows start from zero moments, as a
+        fresh row would."""
         self.opt = self.optimizer(None)
         for name, p in self.net.net.named_parameters():
             moments = by_name.get(name)
@@ -186,8 +190,9 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     held = model.get(header["state"])
     states, rows, batch = packed_states(arrays), header["rows"], header["batch"]
     t0 = time.perf_counter()
+    moments = held.moments()
     if held.net.count(mz.prepare(states)):
-        held.regrow_optimizer()
+        held.regrow_optimizer(moments)
     held.net.net.train()
     held.opt.zero_grad(set_to_none=True)
     policy_term = value_term = 0.0

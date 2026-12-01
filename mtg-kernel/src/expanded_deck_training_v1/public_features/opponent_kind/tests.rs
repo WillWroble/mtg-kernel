@@ -46,6 +46,7 @@ fn episode(learner_seat: u8, kind: Option<ExpandedOpponentKindV1>) -> ExpandedEp
         s_learner: None,
         w_learner: None,
         e_learner: None,
+        x_learner: None,
     };
     ExpandedEpisodeV1 {
         id: format!("opponent-kind-fixture-{learner_seat}"),
