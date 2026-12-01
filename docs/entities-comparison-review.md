@@ -381,3 +381,18 @@ Fix (this commit), for both findings:
   and dropped before the next is read. The scores are published only after every pin and the panel's IDs pass. Peak
   traced memory on a synthetic seat of 100 games of 2.5 MB each (250 MB): 21 MB.
 
+## Follow-up review through `0c9a48aa09bd36899e15504201612e20ec0a5fd3`
+
+**Verified resolutions.** All ten comparison and launcher tests passed, including interrupted retirement and resume. Scoring now releases each full trajectory before loading the next. The previous full-seat memory retention and interrupted deletion findings are resolved. The Rust combat suite and GPU training path were not run in this review.
+
+### Open · High · Reading an archived evaluation can delete a newer run’s games
+
+I scored the three-game fixture, moved its evaluation directory, created a replacement episode at its old path, then read the archived seat again. The read returned scores and deleted the replacement. Every score read calls `retire`, even after cleanup finished. The retired receipt keeps absolute paths into the old directory, which a recipe switch can reuse. Record completion so subsequent reads skip deletion, and confine pending cleanup to verified files inside the seat being retired. Keep the moved-directory reproduction as a regression test. [Retirement](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/entities_compare_v1.py#L253-L262)
+
+### Open · High · Vocabulary growth discards Adam history for existing embedding rows
+
+MageZero replaces the embedding parameter when it grows a table. After growth, `regrow_optimizer` indexes the old optimizer by parameter identity and looks up the **new** parameter. That lookup misses, so the table loses its step counter and both moments for previously trained rows. Capture optimizer state by parameter name before growth, then transfer the existing rows and zero only the appended rows. Test a trained table across two separate vocabulary expansions. Verified by tracing the pinned upstream resize and the server’s transfer code. [Upstream resize](https://github.com/WillWroble/magezero/blob/ee6876b/src/magezero/model.py) · [Optimizer transfer](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/magezero_gpu_v1/mz_server.py#L83-L102)
+
+### Open · Medium · The MageZero socket accepts unrestricted checkpoint deserialization
+
+The load path checks a digest supplied by the same caller that supplies the bytes, then calls `torch.load(..., weights_only=False)`. Any client allowed to submit a checkpoint is therefore trusted to execute Python in the server process. Use the restricted weights-only loader and serialize vocabulary metadata as supported primitive or tensor types. Verify a real checkpoint round trip and rejection of unsupported object types. [Checkpoint loader](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/magezero_gpu_v1/mz_server.py#L67-L76)
