@@ -1,0 +1,277 @@
+"""MageZero's entity net (``magezero.py``) on the GPU for the RT1 trainer:
+batched scoring for every collection thread, and the update's GAE loss and
+Adam step.
+
+    MAGEZERO_SRC=.../src/magezero python mz_server.py --socket PATH [--device cuda]
+        [--max-batch 256] [--stats SECONDS]
+
+Framing as ``entities_gpu_v1/server.py`` (a little-endian u32 header length,
+a JSON header, then the header's arrays). The kernel's checkpoint is a
+container (``MAGIC`` + ``torch.save`` of the net, its vocabs and counts,
+Adam's state and the step), its hex SHA-256 naming the state. Requests:
+  held   {state}: {held}.
+  load   {state} + ``container``: holds that state.
+  init   {seed, out}: writes a fresh net's container to ``out``; {state}.
+  score_batch {state} + packed states: {logits, values}, every state's
+         candidate logits concatenated in order, one value per state.
+  train  {state, out, lr, value_coefficient, batch, rows} + packed states
+         (``rows[k]``: state k's ``selected`` candidate, ``advantage``,
+         ``value_target``, ``first``): grows the vocabs by the ids these
+         states take past MageZero's threshold, takes one Adam step on the
+         GAE loss (each term divided by ``batch``), writes the next container
+         to ``out`` and returns {state, policy_term, value_term, loss, leaf_rows,
+         edge_rows}.
+Packed states: ``ids``, ``values`` (per node), ``edge_child``, ``edge_parent``,
+``edge_label`` (per edge, local), ``candidates`` (local nodes), int32 each,
+with ``node_offsets``, ``edge_offsets``, ``candidate_offsets`` (int64, one
+entry per state + 1) and ``decision_types`` (int32 per state).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import socketserver
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+import magezero as mz
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gpu_wire_v1 import STATS, gae_terms, recv_message, send_json  # noqa: E402
+
+MAGIC = b"MTGMZ1\0\0"
+# A training forward takes states until either budget would be exceeded.
+TRAIN_NODES = 60_000
+TRAIN_PAIRS = 1_000_000
+
+
+def packed_states(arrays: dict) -> list[dict]:
+    o = {k: arrays[k + "_offsets"].astype(np.int64) for k in ("node", "edge", "candidate")}
+    states = []
+    for k in range(len(o["node"]) - 1):
+        n, e, c = (slice(*o[name][k:k + 2]) for name in ("node", "edge", "candidate"))
+        states.append({"ids": arrays["ids"][n], "values": arrays["values"][n], "edge_child": arrays["edge_child"][e],
+                       "edge_parent": arrays["edge_parent"][e], "edge_label": arrays["edge_label"][e],
+                       "candidates": arrays["candidates"][c], "decision_type": int(arrays["decision_types"][k])})
+    return states
+
+
+class Held:
+    """A loaded state: the net, its Adam optimizer and step."""
+
+    def __init__(self, raw: bytes, device: str):
+        if raw[:len(MAGIC)] != MAGIC:
+            raise ValueError("not a MageZero container")
+        saved = torch.load(io.BytesIO(raw[len(MAGIC):]), map_location=device, weights_only=False)
+        self.net = mz.MageZeroNet(device)
+        self.net.load_state_dict(saved["net"])
+        self.step = saved["step"]
+        self.opt = self.optimizer(saved["adam"])
+
+    def optimizer(self, state: dict | None) -> torch.optim.Adam:
+        opt = torch.optim.Adam(self.net.net.parameters(), betas=(0.9, 0.999), eps=1e-8)
+        if state is not None:
+            opt.load_state_dict(state)
+        return opt
+
+    def regrow_optimizer(self) -> None:
+        """After an embedding table grew (a new tensor), Adam keeps every
+        other parameter's moments and the table's existing rows'; the new rows
+        start from zero moments, as a fresh row would."""
+        old = {id(p): self.opt.state.get(p) for p in self.opt.param_groups[0]["params"]}
+        by_name = {name: old.get(id(p)) for name, p in self.net.net.named_parameters()}
+        self.opt = self.optimizer(None)
+        for name, p in self.net.net.named_parameters():
+            moments = by_name.get(name)
+            if moments is None:
+                continue
+            state = {"step": moments["step"]}
+            for key in ("exp_avg", "exp_avg_sq"):
+                grown = torch.zeros_like(p)
+                grown[:moments[key].shape[0]] = moments[key]
+                state[key] = grown
+            self.opt.state[p] = state
+
+    def container(self) -> bytes:
+        buf = io.BytesIO()
+        torch.save({"net": self.net.state_dict(), "adam": self.opt.state_dict(), "step": self.step}, buf)
+        return MAGIC + buf.getvalue()
+
+
+def fresh_container(seed: int, device: str) -> bytes:
+    net = mz.MageZeroNet(device, seed)
+    buf = io.BytesIO()
+    torch.save({"net": net.state_dict(), "adam": None, "step": 0}, buf)
+    return MAGIC + buf.getvalue()
+
+
+class Model:
+    """Held states by SHA-256 (the last few)."""
+
+    def __init__(self, device: str, capacity: int = 8):
+        self.device, self.capacity, self.lock, self.states = device, capacity, threading.Lock(), {}
+
+    def load(self, sha: str, raw: bytes) -> None:
+        if hashlib.sha256(raw).hexdigest() != sha:
+            raise ValueError("container does not match its state")
+        self.put(sha, Held(raw, self.device))
+
+    def put(self, sha: str, held: Held) -> None:
+        self.states.pop(sha, None)
+        self.states[sha] = held
+        while len(self.states) > self.capacity:
+            self.states.pop(next(iter(self.states)))
+
+    def get(self, sha: str) -> Held:
+        if sha not in self.states:
+            raise KeyError(f"server does not hold state {sha}")
+        return self.states[sha]
+
+
+def chunks(states: list[dict]) -> list[tuple[int, int]]:
+    out, lo, nodes, pairs = [], 0, 0, 0
+    for k, s in enumerate(states):
+        n = len(s["ids"])
+        w = 1 + int(np.count_nonzero(mz.mz_dataset.node_types(np.asarray(s["ids"], np.int64)) != mz.NodeType.LEAF))
+        if k > lo and (nodes + n > TRAIN_NODES or pairs + w * w > TRAIN_PAIRS):
+            out.append((lo, k))
+            lo, nodes, pairs = k, 0, 0
+        nodes, pairs = nodes + n, pairs + w * w
+    if lo < len(states):
+        out.append((lo, len(states)))
+    return out
+
+
+def outputs(net: mz.MageZeroNet, states: list[dict]):
+    d = mz.prepare(states)
+    out = net.forward(d)
+    logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
+    return logits, ranges, out[3]
+
+
+def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dict:
+    states = packed_states(arrays)
+    logits, values = [], []
+    for lo in range(0, len(states), max_batch):
+        part = states[lo:lo + max_batch]
+        STATS.batch(len(part))
+        with model.lock, torch.no_grad():
+            net = model.get(header["state"]).net
+            net.net.eval()
+            t0 = time.perf_counter()
+            l, _, v = outputs(net, part)
+            l, v = l.float().cpu(), v.float().cpu()
+        STATS.add("forward", time.perf_counter() - t0)
+        logits += l.tolist()
+        values += v.tolist()
+    return {"logits": logits, "values": values}
+
+
+def train(model: Model, header: dict, arrays: dict) -> dict:
+    with model.lock:
+        try:
+            return train_held(model, header, arrays)
+        except Exception:
+            model.states.pop(header["state"], None)  # possibly stepped: a retry reloads the named container
+            raise
+
+
+def train_held(model: Model, header: dict, arrays: dict) -> dict:
+    held = model.get(header["state"])
+    states, rows, batch = packed_states(arrays), header["rows"], header["batch"]
+    t0 = time.perf_counter()
+    if held.net.count(mz.prepare(states)):
+        held.regrow_optimizer()
+    held.net.net.train()
+    held.opt.zero_grad(set_to_none=True)
+    policy_term = value_term = 0.0
+    coefficient = header["value_coefficient"]
+    for lo, hi in chunks(states):
+        logits, ranges, values = outputs(held.net, states[lo:hi])
+        policy, value, _ = gae_terms(logits.float(), values.float(), ranges, rows[lo:hi], batch)
+        (policy + coefficient * value).backward()
+        policy_term, value_term = policy_term + policy.item(), value_term + value.item()
+    for group in held.opt.param_groups:
+        group["lr"] = header["lr"]
+    held.opt.step()
+    held.step += 1
+    raw = held.container()
+    out = Path(header["out"])
+    partial = out.with_name(out.name + ".partial")
+    partial.write_bytes(raw)
+    partial.replace(out)
+    STATS.add("train", time.perf_counter() - t0)
+    model.states.pop(header["state"])
+    sha = hashlib.sha256(raw).hexdigest()
+    model.put(sha, held)
+    return {"state": sha, "policy_term": policy_term, "value_term": value_term,
+            "loss": policy_term + coefficient * value_term,
+            "leaf_rows": len(held.net.vocab), "edge_rows": len(held.net.edge_vocab)}
+
+
+def serve(path: str, device: str, max_batch: int, stats: float | None = None) -> None:
+    model = Model(device)
+    if stats:
+        STATS.every = stats
+        threading.Thread(target=STATS.run, daemon=True).start()
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            while True:
+                try:
+                    header, arrays = recv_message(self.request)
+                except ConnectionError:
+                    return
+                try:
+                    op = header["op"]
+                    if op == "held":
+                        reply = {"held": header["state"] in model.states}
+                    elif op == "load":
+                        with model.lock:
+                            model.load(header["state"], arrays["container"].tobytes())
+                        reply = {"state": header["state"]}
+                    elif op == "init":
+                        raw = fresh_container(header["seed"], device)
+                        out = Path(header["out"])
+                        partial = out.with_name(out.name + ".partial")
+                        partial.write_bytes(raw)
+                        partial.replace(out)
+                        reply = {"state": hashlib.sha256(raw).hexdigest()}
+                    elif op == "score_batch":
+                        reply = score_batch(model, header, arrays, max_batch)
+                    elif op == "train":
+                        reply = train(model, header, arrays)
+                    else:
+                        raise ValueError(f"unknown op {op!r}")
+                except Exception as e:  # the client gets the error; the server keeps serving
+                    reply = {"error": f"{type(e).__name__}: {e}"}
+                send_json(self.request, reply)
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        request_queue_size = 1024
+
+    Path(path).unlink(missing_ok=True)
+    with Server(path, Handler) as server:
+        print(f"magezero server on {path} ({device}, MageZero {mz.MAGEZERO_COMMIT})", flush=True)
+        server.serve_forever()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--max-batch", type=int, default=256)
+    parser.add_argument("--stats", type=float)
+    args = parser.parse_args()
+    serve(args.socket, args.device, args.max_batch, args.stats)
+
+
+if __name__ == "__main__":
+    main()

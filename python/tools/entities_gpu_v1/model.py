@@ -17,6 +17,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gpu_wire_v1 import gae_terms  # noqa: E402
+
 ROOT, PLAYER, ZONE, STACK_OBJECT, PERMANENT, CARD, ABILITY, LEAF = range(8)
 NODE_TYPES = 8
 LOCAL_TYPES = (ROOT, PLAYER, STACK_OBJECT, PERMANENT, CARD, ABILITY)
@@ -246,24 +251,3 @@ def gae_loss(net: EntitiesNet, p: Plan, groups: list[dict], batch: int) -> tuple
     return policy, value
 
 
-def gae_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: list[dict],
-              batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The GAE loss terms (see ``gae_loss``) of one forward's outputs: each
-    row's logits ``logits[lo:hi]`` and ``values[k]``. Also returns each row's
-    (selected logit, its log-probability, value), detached."""
-    # One segment log-softmax over every row's candidates (a loop per row
-    # costs a kernel launch per row).
-    device = logits.device
-    sizes = torch.tensor([hi - lo for lo, hi in ranges], device=device)
-    seg = torch.repeat_interleave(torch.arange(len(ranges), device=device), sizes)
-    m = logits.new_full((len(ranges),), float("-inf")).scatter_reduce(0, seg, logits, "amax")
-    lse = m + logits.new_zeros(len(ranges)).index_add(0, seg, (logits - m[seg]).exp()).log()
-    chosen = torch.tensor([lo + g["selected"] for (lo, _), g in zip(ranges, groups)], device=device)
-    log_probability = logits[chosen] - lse
-    advantage = torch.tensor([g["advantage"] for g in groups], device=device, dtype=logits.dtype)
-    policy = -(advantage * log_probability).sum()
-    first = torch.tensor([g["first"] for g in groups], device=device)
-    target = torch.tensor([g["value_target"] for g in groups], device=device, dtype=values.dtype)
-    value = ((values - target) ** 2 * first).sum()
-    selected = torch.stack([logits[chosen], log_probability, values], 1).detach()
-    return policy / batch, value / batch, selected
