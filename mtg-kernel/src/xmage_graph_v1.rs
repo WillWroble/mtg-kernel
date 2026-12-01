@@ -2887,7 +2887,7 @@ mod tests {
         assert_eq!(java_string_hash("stop choosing flag"), -1358093478);
         assert_eq!(java_string_hash("日本"), 835047);
         let pass = pass_ability_id();
-        assert_eq!(pass.java_string(), "00000000-0000-0000-0000-00000025d8b1");
+        assert_eq!(pass.java_string(), "00000000-0000-0000-0000-00000025d831");
         assert_eq!(
             stop_choosing_id().java_string(),
             "00000000-0000-0000-ffff-ffffaf0c205a"

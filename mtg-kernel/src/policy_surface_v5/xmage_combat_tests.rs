@@ -258,10 +258,11 @@ fn xmage_menace_attacker_is_never_left_with_exactly_one_blocker() {
     surface
         .apply(&mut state, actions[0].policy_action.clone())
         .unwrap();
-    assert_eq!(
-        state.engine.combat.blocked_by,
-        vec![(menace, vec![blockers[0], blockers[1]])]
-    );
+    // Both blockers on the menace attacker (the engine keeps its own order
+    // of an attacker's blockers; the declaration is the same set).
+    let mut blocked_by = state.engine.combat.blocked_by.clone();
+    blocked_by.iter_mut().for_each(|(_, b)| b.sort());
+    assert_eq!(blocked_by, vec![(menace, vec![blockers[0], blockers[1]])]);
 }
 
 #[test]
