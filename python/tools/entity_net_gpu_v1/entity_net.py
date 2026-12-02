@@ -48,6 +48,10 @@ DROPPED = set(int(i) for i in (mz_vocab.feature_id("PlayerA"), mz_vocab.feature_
 # An id gets a row once it has occurred in more than this many training
 # states (vocab.kept_feature_ids, k=10), counted over every update so far.
 KEEP_AFTER = 10
+# Scoring batches up to this many states build NetGraph's plan (index work full
+# of GPU syncs) on the CPU, as MageZero's server does (its CPU_PLAN_MAX);
+# training always builds it on the device (its leaf dropout draws there).
+CPU_PLAN_MAX = int(os.environ.get("XGRAPH_CPU_PLAN_MAX", 32))
 
 
 def concat(states: list[dict]) -> SimpleNamespace:
@@ -131,8 +135,10 @@ class MageZeroNet:
         t = lambda x: torch.from_numpy(np.ascontiguousarray(x, np.int64))
         state = mz_dataset.states_of(d.edge_offsets)
         g = mz_model.Graphs(t(d.node_type), t(node_row), t(d.values), t(d.offsets), t(d.edge_child + d.offsets[state]),
-                            t(d.edge_parent + d.offsets[state]), t(edge_row)).to(self.device)
-        priority, target, use, value = self.net(g)[:4]
+                            t(d.edge_parent + d.offsets[state]), t(edge_row))
+        on_cpu = not torch.is_grad_enabled() and d.N <= CPU_PLAN_MAX
+        plan = self.net.plan(g).to(self.device) if on_cpu else None
+        priority, target, use, value = self.net(g.to(self.device), plan)[:4]
         return priority, target, use, value
 
     def logits(self, d: SimpleNamespace, decision_types, outputs) -> tuple[torch.Tensor, list[tuple[int, int]]]:
