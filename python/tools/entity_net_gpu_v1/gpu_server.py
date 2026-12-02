@@ -3,7 +3,7 @@ batched scoring for every collection thread, and the update's GAE loss and
 Adam step.
 
     MAGEZERO_SRC=.../src/magezero python gpu_server.py --socket PATH [--device cuda]
-        [--max-batch 256] [--stats SECONDS]
+        [--max-batch 256] [--stats SECONDS] [--logit-cap CAP]
 
 Framing as ``entities_gpu_v1/server.py`` (a little-endian u32 header length,
 a JSON header, then the header's arrays). The kernel's checkpoint is a
@@ -25,6 +25,10 @@ Packed states: ``ids``, ``values`` (per node), ``edge_child``, ``edge_parent``,
 ``edge_label`` (per edge, local), ``candidates`` (local nodes), int32 each,
 with ``node_offsets``, ``edge_offsets``, ``candidate_offsets`` (int64, one
 entry per state + 1) and ``decision_types`` (int32 per state).
+
+``--logit-cap CAP`` bounds every policy logit, scored and trained, smoothly at
+CAP (``CAP * tanh(logit / CAP)``, as ``entities_net_v1``'s ``logit_cap``);
+0, the default, leaves MageZero's logits as they are.
 """
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ MAGIC = b"MTGMZ1\0\0"
 # A training forward takes states until either budget would be exceeded.
 TRAIN_NODES = 60_000
 TRAIN_PAIRS = 1_000_000
+LOGIT_CAP = 0.0  # --logit-cap
 
 
 def packed_states(arrays: dict) -> list[dict]:
@@ -157,6 +162,8 @@ def outputs(net: mz.MageZeroNet, states: list[dict]):
     d = mz.prepare(states)
     out = net.forward(d)
     logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
+    if LOGIT_CAP:
+        logits = LOGIT_CAP * torch.tanh(logits / LOGIT_CAP)
     return logits, ranges, out[3]
 
 
@@ -265,7 +272,7 @@ def serve(path: str, device: str, max_batch: int, stats: float | None = None) ->
 
     Path(path).unlink(missing_ok=True)
     with Server(path, Handler) as server:
-        print(f"magezero server on {path} ({device}, MageZero {mz.MAGEZERO_COMMIT})", flush=True)
+        print(f"magezero server on {path} ({device}, MageZero {mz.MAGEZERO_COMMIT}, logit cap {LOGIT_CAP})", flush=True)
         server.serve_forever()
 
 
@@ -275,7 +282,10 @@ def main() -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-batch", type=int, default=256)
     parser.add_argument("--stats", type=float)
+    parser.add_argument("--logit-cap", type=float, default=0.0)
     args = parser.parse_args()
+    global LOGIT_CAP
+    LOGIT_CAP = args.logit_cap
     serve(args.socket, args.device, args.max_batch, args.stats)
 
 

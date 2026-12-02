@@ -422,3 +422,7 @@ The previous loop selected only the heads present in the batch. The new expressi
 ### Open · Low · Preprocessing silently truncates a surplus edge child
 
 `prepare_v1` zips three edge arrays, then checks the resulting count against only the parent and label lengths. Two child indices with one parent and one label therefore pass validation and lose the trailing child. Check all three lengths before zipping and test each array independently with an extra element. [Edge validation](https://github.com/WillWroble/mtg-kernel/blob/60e3456f91/mtg-kernel/src/xmage_graph_v1/magezero_prepare.rs#L120-L134)
+
+## Run note: block-100 collapse, capped from block 80
+
+The block-100 evaluation fell to 22.8% (95% CI 21.0–24.7) from 43.9% at block 80, near zero on Spy, Wildfire, CawGates and Burn. Under the standing rule (below 40% restores the score limit), the entities arm resumes from its block-80 checkpoint with policy logits capped at 10 (`XGRAPH_LOGIT_CAP=10`, `ENTITIES_ROLLBACK=80`); blocks 81–101 and the block-100 evaluation are kept in `compare/before-rollback-80`. Net-8 continues untouched. The `60e3456f9` preprocessing change is reverted for the run: on a profiling pod its first update did not finish in over 30 minutes. Its two findings above stand for when it returns.

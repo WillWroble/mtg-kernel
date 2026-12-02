@@ -39,6 +39,11 @@
 # and of the evaluations plays XMage combat (entities_compare_v1.py --learner
 # xgraph). Net-8 keeps its server. Use a new ROOT: its sources.json holds the
 # x-graph source (entities_init_v1 xsources), made by that server.
+# XGRAPH_LOGIT_CAP=CAP bounds that server's policy logits at CAP (gpu_server.py
+# --logit-cap; default 0, none).
+#
+# ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
+# once (rollback_entities): it then trains again from block N+1.
 set -euo pipefail
 
 MAGEZERO_COMMIT=ee6876b
@@ -149,6 +154,24 @@ PY
     echo "$(date -u) switched the entities arm from $active to $recipe" > "$before/switched"
 }
 
+# Moves the entities arm's blocks after N, and the evaluations after N, to
+# ROOT/before-rollback-N, once (its `rolled-back` marker), so the arm resumes
+# from its block-N checkpoint and the later milestones are evaluated again.
+rollback_entities() {
+    local n=$1 before="$ROOT/before-rollback-$1" item b
+    [ -e "$before/rolled-back" ] && return 0
+    [ -e "$ROOT/entities/$(printf block-%02d "$n")/completion.json" ] || {
+        echo "the entities arm has no finished block $n to roll back to" >&2
+        return 1
+    }
+    mkdir -p "$before"
+    for item in "$ROOT"/entities/block-* "$ROOT"/eval-block-*; do
+        b=$(basename "$item" | sed -E 's/^(eval-)?block-0*([0-9]+).*/\2/')
+        [ "$b" -gt "$n" ] && mv "$item" "$before/"
+    done
+    echo "$(date -u) rolled the entities arm back to block $n" > "$before/rolled-back"
+}
+
 # The workflow itself, run under the deadline by `main`.
 workflow() {
     ROOT=$(realpath -m "$1")
@@ -206,6 +229,9 @@ workflow() {
     fi
     if [ -n "${ENTITIES_RECIPE:-}" ]; then
         switch_entities_recipe "$ENTITIES_RECIPE"
+    fi
+    if [ -n "${ENTITIES_ROLLBACK:-}" ]; then
+        rollback_entities "$ENTITIES_ROLLBACK"
     fi
 
     if [ "${ENTITIES_GPU:-0}" = 1 ]; then
@@ -269,7 +295,7 @@ workflow() {
         if [ "$xgraph" = 1 ]; then
             rm -f "$ROOT/xgraph.sock"
             python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/xgraph.sock" --device cuda \
-                --stats 300 > "$ROOT/xgraph-server.log" 2>&1 &
+                --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" > "$ROOT/xgraph-server.log" 2>&1 &
             servers="$servers $!"
             names+=(xgraph)
         fi
