@@ -24,10 +24,7 @@ Adam's state and the step), its hex SHA-256 naming the state. Requests:
 Packed states: ``ids``, ``values`` (per node), ``edge_child``, ``edge_parent``,
 ``edge_label`` (per edge, local), ``candidates`` (local nodes), int32 each,
 with ``node_offsets``, ``edge_offsets``, ``candidate_offsets`` (int64, one
-entry per state + 1) and ``decision_types`` (int32 per state). With
-``node_type`` (int8 per node) the states come already through MageZero's
-preprocessing (the kernel's ``xmage_graph_v1::prepare_v1``) and go to the net
-as they are; without it, raw states go through ``entity_net.prepare``.
+entry per state + 1) and ``decision_types`` (int32 per state).
 """
 from __future__ import annotations
 
@@ -62,8 +59,6 @@ def packed_states(arrays: dict) -> list[dict]:
         states.append({"ids": arrays["ids"][n], "values": arrays["values"][n], "edge_child": arrays["edge_child"][e],
                        "edge_parent": arrays["edge_parent"][e], "edge_label": arrays["edge_label"][e],
                        "candidates": arrays["candidates"][c], "decision_type": int(arrays["decision_types"][k])})
-        if "node_type" in arrays:
-            states[-1]["node_type"] = arrays["node_type"][n]
     return states
 
 
@@ -159,7 +154,7 @@ def chunks(states: list[dict]) -> list[tuple[int, int]]:
 
 
 def outputs(net: mz.MageZeroNet, states: list[dict]):
-    d = mz.batch(states)
+    d = mz.prepare(states)
     out = net.forward(d)
     logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
     return logits, ranges, out[3]
@@ -197,7 +192,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     states, rows, batch = packed_states(arrays), header["rows"], header["batch"]
     t0 = time.perf_counter()
     moments = held.moments()
-    if held.net.count(mz.batch(states)):
+    if held.net.count(mz.prepare(states)):
         held.regrow_optimizer(moments)
     held.net.net.train()
     held.opt.zero_grad(set_to_none=True)

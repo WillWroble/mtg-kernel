@@ -2,20 +2,14 @@
 //! the training session API and writes a readable XMage-graph dump
 //! (`xmage_graph_v1`) of the first decision of each kind:
 //!
-//!   xmage_graph_samples_v1 <out-dir> [games] [seed] [json-dir] [prepared-jsonl]
+//!   xmage_graph_samples_v1 <out-dir> [games] [seed] [json-dir]
 //!
 //! `json-dir`, when given, also receives each sample's `LabeledStateWriter`
 //! arrays as JSON (for checking against MageZero's `dataset.py`).
-//! `prepared-jsonl`, when given, receives one line per decision of every
-//! game: its raw graph and candidates as the x-graph learner's row holds them
-//! and the kernel's MageZero preprocessing of it (`xmage_graph_v1::prepare_v1`),
-//! for `scripts/xmage_graph_prepare_parity_v1.py`.
 
-use mtg_kernel::expanded_deck_training_v1::x_learner_v1::XGraphRowV1;
 use mtg_kernel::policy_surface_v5::CombatDecisionsV1;
 use mtg_kernel::rl_session::{FastActorResponseV1, FastActorSessionV1};
 use mtg_kernel::xmage_graph_v1::{CandidateV1, DecisionTypeV1, XmageGraphV1};
-use std::io::Write as _;
 
 const DECKS: [&str; 9] = [
     "Wildfire", "Rally", "Affinity", "Elves", "Spy", "Burn", "Terror", "CawGates", "Faeries",
@@ -85,15 +79,12 @@ fn kind_of(graph: &XmageGraphV1, state: &mtg_kernel::state::GameState) -> Option
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let out_dir = args.get(1).expect(
-        "usage: xmage_graph_samples_v1 <out-dir> [games] [seed] [json-dir] [prepared-jsonl]",
-    );
+    let out_dir = args
+        .get(1)
+        .expect("usage: xmage_graph_samples_v1 <out-dir> [games] [seed] [json-dir]");
     let games: u64 = args.get(2).map_or(200, |a| a.parse().expect("games"));
     let mut seed: u64 = args.get(3).map_or(1, |a| a.parse().expect("seed"));
-    let json_dir = args.get(4).filter(|dir| !dir.is_empty());
-    let mut prepared_out = args
-        .get(5)
-        .map(|path| std::io::BufWriter::new(std::fs::File::create(path).expect("prepared-jsonl")));
+    let json_dir = args.get(4);
     std::fs::create_dir_all(out_dir).expect("out dir");
     let mut found: [Option<String>; 6] = Default::default();
     let mut decisions = 0u64;
@@ -126,20 +117,6 @@ fn main() {
             let timed = session.xmage_graph_v1(false).expect("a current decision");
             let graph_us = clock.elapsed().as_secs_f64() * 1e6;
             std::hint::black_box(&timed);
-            if let Some(out) = prepared_out.as_mut() {
-                let row = XGraphRowV1::of_v1(&timed);
-                let p = row.prepared_v1().expect("MageZero preprocessing");
-                let line = serde_json::json!({
-                    "decision_type": row.decision_type,
-                    "raw": {"ids": row.ids, "values": row.values, "edge_child": row.edge_child,
-                        "edge_parent": row.edge_parent, "edge_label": row.edge_label,
-                        "candidates": row.server_candidates_v1().expect("candidates")},
-                    "prepared": {"ids": p.ids, "values": p.values, "node_type": p.node_type,
-                        "edge_child": p.edge_child, "edge_parent": p.edge_parent,
-                        "edge_label": p.edge_label, "candidates": p.candidates},
-                });
-                writeln!(out, "{line}").expect("write prepared-jsonl");
-            }
             let clock = std::time::Instant::now();
             let flat = baseline.encode(&session);
             let flat_us = clock.elapsed().as_secs_f64() * 1e6;

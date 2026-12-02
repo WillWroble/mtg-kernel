@@ -19,7 +19,7 @@ Sources followed:
 | Piece | Where it runs | What it is |
 |---|---|---|
 | State encoder | kernel (Rust), at the point each decision is encoded, where the full `GameState` is available | a rule-for-rule port of `StateEncoder.processState`. It emits exactly the arrays `LabeledStateWriter` writes: node ids `indexFor(hash64(name))`, values, child/parent edges with hashed labels, and the candidate nodes. The XMage hash is reimplemented and checked against `vocab.feature_id` on a list of strings. |
-| Node types, hiding the opponent's hand, entity flattening, id → row | GPU server (Python) | **imported from MageZero**: `dataset.node_types`, `hide_opponent_hand`, `flatten_zones(mode="entities")`, `map_ids`. For speed the x-graph learner runs the first three in the kernel (`xmage_graph_v1::prepare_v1`, a mask-for-mask port) and sends prepared states; `scripts/xmage_graph_prepare_parity_v1.py` checks its arrays equal MageZero's own on every decision of sample games. The server still prepares raw states with MageZero's code |
+| Node types, hiding the opponent's hand, entity flattening, id → row | GPU server (Python) | **imported from MageZero**: `dataset.node_types`, `hide_opponent_hand`, `flatten_zones(mode="entities")`, `map_ids` |
 | Network | GPU server | **MageZero's `model.NetGraph` itself**, imported, not rewritten (settings in §5) |
 | Vocabulary | GPU server | MageZero's `FeatureVocab`: append-only. An id gets a row the first time it is seen, initialised from its own per-id stream (`initial_rows`) |
 | Training | GPU server | Basilisk's A2C/GAE settings as before (γ 1, λ 0.9, lr 4e-4, 160 games per update, value coefficient 0.5, entropy 0), with MageZero's heads (§4) |
