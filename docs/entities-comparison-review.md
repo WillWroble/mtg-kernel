@@ -410,3 +410,15 @@ With the three-game seat fixture I collected a legacy panel, disabled collection
 ### Open · Medium · Concurrent x-graph scoring retries can resend the same checkpoint
 
 After a batched score misses an evicted state, each waiting collection worker can independently observe the state missing and upload a full copy before the first load completes. The server serializes those loads, so later workers can wait through repeated deserialization of identical bytes. Coordinate uploads per server and state, then repeat the held check inside that lock, as the net-8 client does. A fake server that delays the first load should observe one upload when several score requests recover together. [X-graph retry](https://github.com/WillWroble/mtg-kernel/blob/a243b7b07d/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L178-L186) · [Upload check](https://github.com/WillWroble/mtg-kernel/blob/a243b7b07d/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L237-L244)
+
+## Follow-up review through `60e3456f9161eff168bfc8aaaf91ca6eeabcd3bb`
+
+All 13 comparison and launcher tests passed. The findings below come from source inspection. This run did not execute GPU training or the Rust/Python parity harness. The x-graph checkpoint upload still performs its held check outside a shared upload lock.
+
+### Open · Medium · Vectorized logits change Adam updates for absent decision heads
+
+The previous loop selected only the heads present in the batch. The new expression always references priority, target, and use, including empty selections. With `zero_grad(set_to_none=True)`, this changes an absent head’s gradient from absent to a zero tensor. Adam then advances that head’s step and can move its weights using momentum from an earlier update. A forward-logit comparison misses this difference. Retain vectorization within each present head and omit absent heads from the autograd graph. Compare parameters, step counters, and moments against the previous loop after a mixed-head update followed by a priority-only update. [Logit assembly](https://github.com/WillWroble/mtg-kernel/blob/60e3456f91/python/tools/entity_net_gpu_v1/entity_net.py#L169-L185)
+
+### Open · Low · Preprocessing silently truncates a surplus edge child
+
+`prepare_v1` zips three edge arrays, then checks the resulting count against only the parent and label lengths. Two child indices with one parent and one label therefore pass validation and lose the trailing child. Check all three lengths before zipping and test each array independently with an extra element. [Edge validation](https://github.com/WillWroble/mtg-kernel/blob/60e3456f91/mtg-kernel/src/xmage_graph_v1/magezero_prepare.rs#L120-L134)
