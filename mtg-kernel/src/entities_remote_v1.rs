@@ -209,13 +209,18 @@ fn batcher_v1(queue: &Mutex<Receiver<ScoreJobV1>>, wait: Duration) {
         for job in jobs {
             by_state.entry((job.server.clone(), job.op, job.state.clone())).or_default().push(job);
         }
-        for ((server, op, state), jobs) in by_state {
-            let scored = score_batch_v1(&server, op, &state, &jobs);
-            for (job, result) in jobs.into_iter().zip(scored) {
-                // A collection thread that gave up is not an error here.
-                let _ = job.reply.send(result);
+        // One request per group, at once (groups for server replicas run in parallel).
+        std::thread::scope(|scope| {
+            for ((server, op, state), jobs) in by_state {
+                scope.spawn(move || {
+                    let scored = score_batch_v1(&server, op, &state, &jobs);
+                    for (job, result) in jobs.into_iter().zip(scored) {
+                        // A collection thread that gave up is not an error here.
+                        let _ = job.reply.send(result);
+                    }
+                });
             }
-        }
+        });
     }
 }
 

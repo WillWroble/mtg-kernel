@@ -40,7 +40,9 @@
 # xgraph). Net-8 keeps its server. Use a new ROOT: its sources.json holds the
 # x-graph source (entities_init_v1 xsources), made by that server.
 # XGRAPH_LOGIT_CAP=CAP bounds that server's policy logits at CAP (gpu_server.py
-# --logit-cap; default 0, none).
+# --logit-cap; default 0, none). XGRAPH_REPLICAS=K (default 1) runs K copies of
+# that server on the GPU (sockets xgraph.sock, xgraph-1.sock, ...): collection
+# threads score on all K (MTG_XGRAPH_SCORE_SERVERS), training on the first.
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -294,11 +296,15 @@ workflow() {
             servers="$servers $!"
         done
         if [ "$xgraph" = 1 ]; then
-            rm -f "$ROOT/xgraph.sock"
-            python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/xgraph.sock" --device cuda \
-                --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" > "$ROOT/xgraph-server.log" 2>&1 &
-            servers="$servers $!"
-            names+=(xgraph)
+            local replica scoring=()
+            for replica in xgraph $(seq -f xgraph-%g 1 $(( ${XGRAPH_REPLICAS:-1} - 1 ))); do
+                rm -f "$ROOT/$replica.sock"
+                python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/$replica.sock" --device cuda \
+                    --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" > "$ROOT/$replica-server.log" 2>&1 &
+                servers="$servers $!"
+                names+=("$replica")
+                scoring+=("$ROOT/$replica.sock")
+            done
         fi
         # shellcheck disable=SC2064 # the PIDs are fixed now
         trap "status=\$?; kill $servers 2> /dev/null || true; wait $servers 2> /dev/null || true; exit \$status" EXIT
@@ -314,6 +320,8 @@ workflow() {
         done
         if [ "$xgraph" = 1 ]; then
             export MTG_XGRAPH_SERVER="$ROOT/xgraph.sock" MTG_NET8_SERVER="$ROOT/net8.sock"
+            MTG_XGRAPH_SCORE_SERVERS=$(IFS=,; echo "${scoring[*]}")
+            export MTG_XGRAPH_SCORE_SERVERS
             # The sources once, the x-graph container made by its server.
             if [ ! -s "$ROOT/sources.json" ]; then
                 target/release/entities_init_v1 xsources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"

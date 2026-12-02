@@ -14,7 +14,9 @@
 //! **Collection.** At each of its decisions the policy encodes the session
 //! as XMage's graph (`FastActorSessionV1::xmage_graph_v1`), scores it on the
 //! server in a batch with the other collection threads' decisions
-//! (`entities_remote_v1::submit_v1`), and draws from the logits, in the
+//! (`entities_remote_v1::submit_v1`; with `MTG_XGRAPH_SCORE_SERVERS`, a
+//! comma-separated list of replicas of the server, each collection thread
+//! scores on one of them, [`score_server_v1`]), and draws from the logits, in the
 //! session's candidate order, with the policy's own sampler. The row keeps
 //! the graph ([`XGraphRowV1`]) in place of a tensor and the server's value
 //! as its GAE baseline.
@@ -64,6 +66,22 @@ pub type XLearnerCheckpointV1 = ELearnerCheckpointV1;
 /// The server's socket, if one is configured (Unix only).
 pub(crate) fn server_v1() -> Option<String> {
     std::env::var("MTG_XGRAPH_SERVER").ok().filter(|path| cfg!(unix) && !path.is_empty())
+}
+
+/// The server a collection thread scores on: one of `MTG_XGRAPH_SCORE_SERVERS`
+/// (replicas of `server`, each loading the state it lacks), fixed per
+/// thread, else `server` itself. Replicas let the GPU take several batches at
+/// once: one server's forward is mostly per-call overhead.
+fn score_server_v1(server: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let replicas = std::env::var("MTG_XGRAPH_SCORE_SERVERS").unwrap_or_default();
+    let replicas: Vec<&str> = replicas.split(',').filter(|r| !r.is_empty()).collect();
+    if replicas.is_empty() {
+        return server.to_string();
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut hasher);
+    replicas[hasher.finish() as usize % replicas.len()].to_string()
 }
 
 /// One candidate of a decision, in the session's order.
@@ -176,11 +194,12 @@ impl XModelV1 {
 
     /// The decision's (logits in the session's order, value).
     pub(crate) fn score_v1(&self, graph: &XGraphRowV1) -> Result<(Vec<f32>, f32), String> {
-        let score = || remote::score(&self.server, &self.state, graph);
+        let server = score_server_v1(&self.server);
+        let score = || remote::score(&server, &self.state, graph);
         let (logits, value) = match score() {
             // The server keeps its most recently used states only.
             Err(error) if error.contains("server does not hold state") => {
-                remote::load(&self.server, &self.state, &self.container).and_then(|_| score())?
+                remote::load(&server, &self.state, &self.container).and_then(|_| score())?
             }
             other => other?,
         };
