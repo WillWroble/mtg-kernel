@@ -8598,6 +8598,27 @@ impl FastActorSessionV1 {
         ))
     }
 
+    /// The current decision's encoder inputs, for the encoder's equivalence test.
+    #[cfg(test)]
+    pub(crate) fn xmage_graph_inputs_for_test_v1(
+        &self,
+    ) -> (
+        &crate::state::GameState,
+        &PolicySurfaceV5,
+        crate::ids::PlayerId,
+        &PolicyDecisionV5,
+        &[CorePolicyActionCandidateV1],
+    ) {
+        let current = self.current.as_ref().expect("a current decision");
+        (
+            &self.state,
+            &self.surface,
+            current.actor,
+            &current.origin_decision,
+            &current.candidates,
+        )
+    }
+
     pub(crate) fn enable_spellbench_neutral_choices(&mut self) {
         assert_eq!(
             self.policy_step_count, 0,
