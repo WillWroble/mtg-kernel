@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import math
 from types import SimpleNamespace
 
@@ -262,7 +263,7 @@ def first_step_checks(path: str, tmp: Path, rng: np.random.Generator) -> dict:
     values = net.flat().numpy()
     first = second = np.zeros_like(values)
     anchor = float(net.scorer[2].bias.detach()[0])
-    ok = []
+    ok, gaps = [], []
     for k, ((decisions, rows, groups), (want_p, want_m, want_v)) in enumerate(zip(steps, reference)):
         out = tmp / f"step-{k}.bin"
         reply = ask(path, {"op": "net8_train", "lr": lr, "value_coefficient": c, "step": k, "groups": groups,
@@ -272,9 +273,17 @@ def first_step_checks(path: str, tmp: Path, rng: np.random.Generator) -> dict:
             ok.append(False)
             break
         values, first, second = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1).copy()
-        ok.append(float(np.abs(values - flat_of(want_p)).max()) < 1e-5
+        # The worst gaps, reported whatever the verdict (a device's float order shows here).
+        gaps.append({"step": k, "values_max_abs": float(np.abs(values - flat_of(want_p)).max()),
+                     "first_max_rel": float((np.abs(first - flat_of(want_m)) / (np.abs(flat_of(want_m)) + 1e-8)).max()),
+                     "second_max_rel": float((np.abs(second - flat_of(want_v)) / (np.abs(flat_of(want_v)) + 1e-11)).max())})
+        # Adam divides each gradient by its own running size, so a parameter
+        # whose gradient is near zero turns float-order differences between
+        # devices into visible step differences: the bound is 5% of one step.
+        ok.append(float(np.abs(values - flat_of(want_p)).max()) < 0.05 * lr
                   and np.allclose(first, flat_of(want_m), rtol=1e-3, atol=1e-8)
                   and np.allclose(second, flat_of(want_v), rtol=1e-3, atol=1e-11))
+    print(json.dumps({"two_step_gaps": gaps}), file=sys.stderr)
     return {"a first step without edges or refs, then one with both, match the dense reference": len(ok) == 2 and all(ok)}
 
 
