@@ -38,7 +38,7 @@ use super::{
 use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::sideboard_play_policy_v1::FrozenPlayPolicyV1;
 use crate::training_math_v1::TrainingMathV1;
-use crate::xmage_graph_v1::{CandidateV1, DecisionTypeV1, XmageGraphV1};
+use crate::xmage_graph_v1::{prepare_v1, CandidateV1, DecisionTypeV1, PreparedGraphV1, XmageGraphV1};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -118,7 +118,7 @@ impl XGraphRowV1 {
 
     /// The candidate nodes the server scores (none for CHOOSE_USE, which
     /// gets the use head's two logits, false then true).
-    fn server_candidates_v1(&self) -> Result<Vec<i32>, String> {
+    pub fn server_candidates_v1(&self) -> Result<Vec<i32>, String> {
         let nodes = self.ids.len() as u32;
         if self.is_use_v1() {
             ensure(
@@ -134,6 +134,14 @@ impl XGraphRowV1 {
                 _ => Err("an x-graph decision's candidate is not one of its nodes".to_string()),
             })
             .collect()
+    }
+
+    /// The decision as the server's `NetGraph` takes it: MageZero's
+    /// preprocessing (`xmage_graph_v1::prepare_v1`), done here instead of on
+    /// the server.
+    pub fn prepared_v1(&self) -> Result<PreparedGraphV1, String> {
+        let candidates = self.server_candidates_v1()?;
+        prepare_v1(&self.ids, &self.values, &self.edge_child, &self.edge_parent, &self.edge_label, &candidates)
     }
 
     /// How many logits the server returns for this decision.
@@ -204,16 +212,19 @@ mod remote {
         (name, "<i4", values.len(), le(values, |x| x.to_le_bytes().to_vec()))
     }
 
-    /// One decision's arrays; packing concatenates each.
+    /// One decision's arrays, preprocessed (the server skips its
+    /// `prepare` when `node_type` is sent); packing concatenates each.
     pub(super) fn arrays(graph: &XGraphRowV1) -> Result<Vec<ArrayV1>, String> {
+        let g = graph.prepared_v1()?;
         Ok(vec![
-            i32_array("ids", &graph.ids),
-            i32_array("values", &graph.values),
-            i32_array("edge_child", &graph.edge_child),
-            i32_array("edge_parent", &graph.edge_parent),
-            i32_array("edge_label", &graph.edge_label),
-            i32_array("candidates", &graph.server_candidates_v1()?),
+            i32_array("ids", &g.ids),
+            i32_array("values", &g.values),
+            i32_array("edge_child", &g.edge_child),
+            i32_array("edge_parent", &g.edge_parent),
+            i32_array("edge_label", &g.edge_label),
+            i32_array("candidates", &g.candidates),
             i32_array("decision_types", &[graph.decision_type]),
+            ("node_type", "|i1", g.node_type.len(), le(&g.node_type, |x| x.to_le_bytes().to_vec())),
         ])
     }
 
@@ -568,7 +579,7 @@ mod tests {
 
     fn graph(decision_type: DecisionTypeV1, candidates: Vec<CandidateV1>) -> XmageGraphV1 {
         XmageGraphV1 {
-            ids: vec![11, 12, 13],
+            ids: vec![0, 12, 13],
             values: vec![0, 5, 0],
             edge_child: vec![1, 2],
             edge_parent: vec![0, 0],
@@ -655,25 +666,45 @@ mod tests {
         let mut b = XGraphRowV1::of_v1(&graph(DecisionTypeV1::ChooseUse, vec![CandidateV1::UseFalse, CandidateV1::UseTrue]));
         b.ids.push(14);
         b.values.push(1);
+        b.edge_child.push(3);
+        b.edge_parent.push(0);
+        b.edge_label.push(9);
         let parts = [remote::arrays(&a).unwrap(), remote::arrays(&b).unwrap()];
         let refs: Vec<&[crate::entities_remote_v1::ArrayV1]> = parts.iter().map(Vec::as_slice).collect();
         let packed = remote::pack(&refs);
         let get = |name: &str| packed.iter().find(|a| a.0 == name).unwrap();
         let ints = |name: &str| -> Vec<i64> {
             let (_, dtype, count, bytes) = get(name);
-            let width = if *dtype == "<i8" { 8 } else { 4 };
-            assert_eq!(bytes.len(), count * width);
-            bytes
-                .chunks_exact(width)
-                .map(|c| if width == 8 { i64::from_le_bytes(c.try_into().unwrap()) } else { i64::from(i32::from_le_bytes(c.try_into().unwrap())) })
-                .collect()
+            assert_eq!(bytes.len(), count * width(dtype));
+            le_ints(dtype, bytes)
         };
-        assert_eq!(ints("ids"), vec![11, 12, 13, 11, 12, 13, 14]);
+        assert_eq!(ints("ids"), vec![0, 12, 13, 0, 12, 13, 14]);
+        assert_eq!(ints("node_type"), vec![0, 7, 7, 0, 7, 7, 7]);
         assert_eq!(ints("candidates"), vec![1, 2]);
         assert_eq!(ints("decision_types"), vec![0, 5]);
         assert_eq!(ints("node_offsets"), vec![0, 3, 7]);
-        assert_eq!(ints("edge_offsets"), vec![0, 2, 4]);
+        assert_eq!(ints("edge_offsets"), vec![0, 2, 5]);
         assert_eq!(ints("candidate_offsets"), vec![0, 2, 2]);
+    }
+
+    fn width(dtype: &str) -> usize {
+        match dtype {
+            "<i8" => 8,
+            "|i1" => 1,
+            _ => 4,
+        }
+    }
+
+    /// Little-endian integers of `dtype` (`<i8`, `|i1` or `<i4`).
+    fn le_ints(dtype: &str, bytes: &[u8]) -> Vec<i64> {
+        bytes
+            .chunks_exact(width(dtype))
+            .map(|c| match c.len() {
+                8 => i64::from_le_bytes(c.try_into().unwrap()),
+                1 => i64::from(c[0] as i8),
+                _ => i64::from(i32::from_le_bytes(c.try_into().unwrap())),
+            })
+            .collect()
     }
 
     /// A stand-in server: each `score_batch` gets, per state, logits
@@ -699,13 +730,10 @@ mod tests {
                     let header: Value = serde_json::from_slice(&head).unwrap();
                     let mut arrays = std::collections::BTreeMap::new();
                     for a in header["arrays"].as_array().unwrap() {
-                        let width = if a[1] == "<i8" { 8 } else { 4 };
-                        let mut bytes = vec![0u8; width * a[2].as_u64().unwrap() as usize];
+                        let dtype = a[1].as_str().unwrap();
+                        let mut bytes = vec![0u8; width(dtype) * a[2].as_u64().unwrap() as usize];
                         stream.read_exact(&mut bytes).unwrap();
-                        let ints: Vec<i64> = bytes
-                            .chunks_exact(width)
-                            .map(|c| if width == 8 { i64::from_le_bytes(c.try_into().unwrap()) } else { i64::from(i32::from_le_bytes(c.try_into().unwrap())) })
-                            .collect();
+                        let ints = le_ints(dtype, &bytes);
                         arrays.insert(a[0].as_str().unwrap().to_string(), ints);
                     }
                     assert_eq!(header["op"], "score_batch");

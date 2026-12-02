@@ -51,22 +51,36 @@ KEEP_AFTER = 10
 
 
 def concat(states: list[dict]) -> SimpleNamespace:
-    """The states as one batch, in ``H5Graphs``' layout (edges and candidates local to their state)."""
+    """The states as one batch, in ``H5Graphs``' layout (edges and candidates local to their state).
+    Node types are the states' own when given (prepared states), else ``dataset.node_types``."""
     count = lambda key: np.array([len(s[key]) for s in states], np.int64)
     offsets = lambda key: np.concatenate([[0], np.cumsum(count(key))])
     cat = lambda key, dtype: np.concatenate([np.asarray(s[key], dtype) for s in states]) if states \
         else np.empty(0, dtype)
     ids = cat("ids", np.int64)
+    node_type = cat("node_type", np.int8) if is_prepared(states) else mz_dataset.node_types(ids)
     return SimpleNamespace(N=len(states), ids=ids, values=cat("values", np.int64),
-                           node_type=mz_dataset.node_types(ids), offsets=offsets("ids"),
+                           node_type=node_type, offsets=offsets("ids"),
                            edge_child=cat("edge_child", np.int64), edge_parent=cat("edge_parent", np.int64),
                            edge_label=cat("edge_label", np.int64), edge_offsets=offsets("edge_child"),
                            cand_node=cat("candidates", np.int64), cand_offsets=offsets("candidates"))
 
 
+def is_prepared(states: list[dict]) -> bool:
+    """Whether the states come preprocessed (with ``node_type``): the kernel's
+    port of ``prepare`` (``xmage_graph_v1::prepare_v1``, checked against it by
+    scripts/xmage_graph_prepare_parity_v1.py)."""
+    return bool(states) and "node_type" in states[0]
+
+
+def batch(states: list[dict]) -> SimpleNamespace:
+    """The states as NetGraph's batch: prepared states as they are, raw ones through ``prepare``."""
+    return concat(states) if is_prepared(states) else prepare(states)
+
+
 def prepare(states: list[dict]) -> SimpleNamespace:
-    """MageZero's preprocessing of a batch: the opponent's hand hidden, then
-    the "entities" flattening, candidates following their nodes."""
+    """MageZero's preprocessing of a batch of raw states: the opponent's hand
+    hidden, then the "entities" flattening, candidates following their nodes."""
     d = concat(states)
     with contextlib.redirect_stdout(io.StringIO()):  # both print a summary per call
         mz_dataset.H5Graphs.hide_opponent_hand(d)
@@ -82,6 +96,17 @@ def prepare(states: list[dict]) -> SimpleNamespace:
     d.cand_node = (np.cumsum(keep) - 1)[cand] - offsets[cand_state]
     d.offsets, d.edge_offsets = offsets, edge_offsets
     return d
+
+
+def unbatch(d: SimpleNamespace) -> list[dict]:
+    """A prepared batch split back into prepared states (with ``node_type``)."""
+    states = []
+    for k in range(d.N):
+        n, e, c = (slice(o[k], o[k + 1]) for o in (d.offsets, d.edge_offsets, d.cand_offsets))
+        states.append({"ids": d.ids[n], "values": d.values[n], "node_type": d.node_type[n],
+                       "edge_child": d.edge_child[e], "edge_parent": d.edge_parent[e], "edge_label": d.edge_label[e],
+                       "candidates": d.cand_node[c]})
+    return states
 
 
 class MageZeroNet:
@@ -141,18 +166,21 @@ class MageZeroNet:
         choose decisions (options as ability nodes), target for CHOOSE_TARGET,
         the use head (false, true) for CHOOSE_USE."""
         priority, target, use, _ = outputs
-        parts, ranges, at = [], [], 0
-        for k, kind in enumerate(decision_types):
-            if kind == CHOOSE_USE:
-                part = use[k]
-            else:
-                lo, hi = d.cand_offsets[k], d.cand_offsets[k + 1]
-                nodes = torch.from_numpy(d.cand_node[lo:hi] + d.offsets[k]).to(priority.device)
-                part = (priority if kind in PRIORITY_HEAD else target)[nodes]
-            parts.append(part)
-            ranges.append((at, at + len(part)))
-            at += len(part)
-        return torch.cat(parts), ranges
+        kinds = np.asarray(decision_types)
+        is_use = kinds == CHOOSE_USE
+        width = np.where(is_use, 2, np.diff(d.cand_offsets))
+        start = np.concatenate([[0], np.cumsum(width)])
+        # the node candidates (a CHOOSE_USE state's are ignored) and where each logit goes in the result
+        cand_state = mz_dataset.states_of(d.cand_offsets)
+        j = np.flatnonzero(~is_use[cand_state])
+        s = cand_state[j]
+        node_at = start[s] + j - d.cand_offsets[s]
+        use_at = (start[:-1][is_use, None] + np.arange(2)).ravel()
+        device = lambda x: torch.from_numpy(np.ascontiguousarray(x, np.int64)).to(priority.device)
+        nodes, head = device(d.cand_node[j] + d.offsets[s]), device(np.isin(kinds[s], PRIORITY_HEAD)).bool()
+        values = torch.cat([torch.where(head, priority[nodes], target[nodes]), use[device(np.flatnonzero(is_use))].ravel()])
+        logits = values[device(np.argsort(np.concatenate([node_at, use_at])))]
+        return logits, list(zip(start[:-1].tolist(), start[1:].tolist()))
 
     def state_dict(self) -> dict:
         return {"magezero_commit": MAGEZERO_COMMIT, "arch": dict(self.net.arch), "model": self.net.state_dict(),
