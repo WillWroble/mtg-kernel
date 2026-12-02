@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import os
 import socketserver
 import sys
 import threading
@@ -50,9 +51,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gpu_wire_v1 import STATS, gae_terms, recv_message, send_json  # noqa: E402
 
 MAGIC = b"MTGMZ1\0\0"
-# A training forward takes states until either budget would be exceeded.
-TRAIN_NODES = 60_000
-TRAIN_PAIRS = 1_000_000
+# A training forward takes states until either budget would be exceeded
+# (XGRAPH_TRAIN_NODES, XGRAPH_TRAIN_PAIRS): bigger chunks take the same step
+# in fewer, larger passes, within the GPU's memory.
+TRAIN_NODES = int(os.environ.get("XGRAPH_TRAIN_NODES", 60_000))
+TRAIN_PAIRS = int(os.environ.get("XGRAPH_TRAIN_PAIRS", 1_000_000))
 LOGIT_CAP = 0.0  # --logit-cap
 
 
