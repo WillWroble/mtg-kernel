@@ -432,3 +432,15 @@ The revised check compares input arrays and floating-point losses, all computed 
 ## Run note: block-100 collapse, capped restart
 
 The block-100 evaluation fell to 22.8% (95% CI 21.0–24.7) from 43.9% at block 80, near zero on Spy, Wildfire, CawGates and Burn. Under the standing rule (below 40% restores the score limit), the entities arm restarts from block 1 with policy logits capped at 10 (`XGRAPH_LOGIT_CAP=10`, `ENTITIES_ROLLBACK=0`), so its whole lineage is capped; the uncapped blocks 1–101 and their evaluations are kept in `compare/before-rollback-0`. Net-8 continues untouched. The `60e3456f9` preprocessing change is reverted for the run: on a profiling pod its first update did not finish in over 30 minutes. Its two findings above stand for when it returns.
+
+## Follow-up review through `63e3e1d0df53d5205a3212a62bb27f4d41cb4a46`
+
+All 13 comparison and launcher tests passed. The branch restored per-decision head selection and removed the Rust preprocessing path. That removes the absent-head Adam regression and the edge truncation identified at `60e3456`. The raw-versus-preprocessed parity finding is superseded. The duplicate checkpoint upload finding still applies when several workers first reach a cold replica.
+
+### Open · High · Changing the logit cap silently changes the policy behind a checkpoint
+
+The x-graph server applies its process-wide cap during scoring and training. The cap is absent from the saved container and the comparison’s panel identity. Restarting the same root with a different cap can therefore reuse an old panel for the same checkpoint pair while fresh games use different action probabilities. Pin the cap in the model or policy configuration, preserve zero for legacy checkpoints, and check it on resume and panel reuse. Test that changing only the cap cannot reuse the previous evaluation. [Scoring transform](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/python/tools/entity_net_gpu_v1/gpu_server.py#L160-L168) · [Launcher](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/scripts/experiments/entities_compare_v1.sh#L299-L310)
+
+### Open · Medium · Every batch group loses its persistent socket connection
+
+The shared batcher now starts a scoped thread for every group, even when there is one group and one replica. The socket cache is thread-local, so that thread connects, sends one request, then exits and drops the socket. The Python server also starts a handler thread for the new connection. Keep the single-group case on the batcher thread and use persistent workers for parallel groups. Verify repeated batches reuse connections with an accept counter. This follows from the thread lifetimes in source. Throughput was not measured. [Batch dispatch](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/mtg-kernel/src/entities_remote_v1.rs#L209-L225) · [Socket cache](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/mtg-kernel/src/entities_remote_v1.rs#L58-L82)
