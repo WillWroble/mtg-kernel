@@ -60,6 +60,9 @@ LOGIT_CAP = 0.0  # --logit-cap
 # XGRAPH_NODE_CACHE=SLOTS: scoring reads local-pass outputs of nodes seen before from a node cache per held
 # state (entity_net.down_keys); 0, the default, computes every node.
 NODE_CACHE = int(os.environ.get("XGRAPH_NODE_CACHE", 0))
+# XGRAPH_THREADS: PyTorch's CPU threads. Scoring's CPU work (small batches' plans) is too small to share out, and
+# more threads only take cores from the games being scored (its default is every core).
+THREADS = int(os.environ.get("XGRAPH_THREADS", 4))
 
 
 def packed_states(arrays: dict) -> list[dict]:
@@ -308,6 +311,7 @@ def main() -> None:
     args = parser.parse_args()
     global LOGIT_CAP
     LOGIT_CAP = args.logit_cap
+    torch.set_num_threads(THREADS)
     serve(args.socket, args.device, args.max_batch, args.stats)
 
 
