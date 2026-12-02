@@ -57,6 +57,9 @@ MAGIC = b"MTGMZ1\0\0"
 TRAIN_NODES = int(os.environ.get("XGRAPH_TRAIN_NODES", 60_000))
 TRAIN_PAIRS = int(os.environ.get("XGRAPH_TRAIN_PAIRS", 1_000_000))
 LOGIT_CAP = 0.0  # --logit-cap
+# XGRAPH_NODE_CACHE=SLOTS: scoring reads local-pass outputs of nodes seen before from a node cache per held
+# state (entity_net.down_keys); 0, the default, computes every node.
+NODE_CACHE = int(os.environ.get("XGRAPH_NODE_CACHE", 0))
 
 
 def packed_states(arrays: dict) -> list[dict]:
@@ -82,6 +85,13 @@ class Held:
         self.net.load_state_dict(saved["net"])
         self.step = saved["step"]
         self.opt = self.optimizer(saved["adam"])
+        self.cache = None
+
+    def node_cache(self):
+        """This state's node cache (NODE_CACHE slots), made on first use; None when off."""
+        if NODE_CACHE and self.cache is None:
+            self.cache = mz.mz_cache.NodeCache(self.net.net, self.net.device, NODE_CACHE)
+        return self.cache
 
     def optimizer(self, state: dict | None) -> torch.optim.Adam:
         opt = torch.optim.Adam(self.net.net.parameters(), betas=(0.9, 0.999), eps=1e-8)
@@ -161,9 +171,9 @@ def chunks(states: list[dict]) -> list[tuple[int, int]]:
     return out
 
 
-def outputs(net: mz.MageZeroNet, states: list[dict]):
+def outputs(net: mz.MageZeroNet, states: list[dict], cache=None):
     d = mz.prepare(states)
-    out = net.forward(d)
+    out = net.forward(d, cache)
     logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
     if LOGIT_CAP:
         logits = LOGIT_CAP * torch.tanh(logits / LOGIT_CAP)
@@ -177,10 +187,10 @@ def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dic
         part = states[lo:lo + max_batch]
         STATS.batch(len(part))
         with model.lock, torch.no_grad():
-            net = model.get(header["state"]).net
-            net.net.eval()
+            held = model.get(header["state"])
+            held.net.net.eval()
             t0 = time.perf_counter()
-            l, _, v = outputs(net, part)
+            l, _, v = outputs(held.net, part, held.node_cache())
             l, v = l.float().cpu(), v.float().cpu()
         STATS.add("forward", time.perf_counter() - t0)
         logits += l.tolist()
@@ -217,6 +227,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
         group["lr"] = header["lr"]
     held.opt.step()
     held.step += 1
+    held.cache = None  # the outputs it holds are the old weights'
     raw = held.container()
     out = Path(header["out"])
     partial = out.with_name(out.name + ".partial")

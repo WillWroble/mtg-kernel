@@ -113,6 +113,18 @@ def main() -> int:
     held = model.get(state)
     assert reply["leaf_rows"] > 1 and int(held.opt.state[held.net.net.embedding.weight]["step"]) == held.step == 4
     print("a grown table keeps its Adam step count")
+
+    # The node cache scores as the full forward: cold, repeated, and with one leaf changed per state (only its
+    # node and those below it recompute).
+    changed = [{**s, "values": np.where(np.arange(len(s["values"])) == np.flatnonzero(np.asarray(s["values"]))[0],
+                                        np.asarray(s["values"]) + 3, s["values"])} for s in states]
+    cache = mz.mz_cache.NodeCache(held.net.net, args.device, 4096)
+    with torch.no_grad():
+        held.net.net.eval()
+        for batch in (states, states, changed, states + changed):
+            (a, _, va), (b, _, vb) = server.outputs(held.net, batch), server.outputs(held.net, batch, cache)
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5) and torch.allclose(va, vb, rtol=1e-4, atol=1e-5)
+    print("the node cache scores as the full forward")
     return 0
 
 

@@ -28,6 +28,7 @@ MAGEZERO_COMMIT = "ee6876b"
 sys.path.insert(0, os.environ.get("MAGEZERO_SRC", "/workspace/magezero/src/magezero"))
 import dataset as mz_dataset  # noqa: E402
 import model as mz_model  # noqa: E402
+import cache as mz_cache  # noqa: E402
 import vocab as mz_vocab  # noqa: E402
 
 NodeType = mz_model.NodeType
@@ -88,6 +89,45 @@ def prepare(states: list[dict]) -> SimpleNamespace:
     return d
 
 
+def _mix(x: np.ndarray) -> np.ndarray:
+    """splitmix64's finalizer, elementwise on uint64."""
+    x = x + np.uint64(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return x ^ (x >> np.uint64(31))
+
+
+def down_keys(ids, values, node_type, plan, passes: int) -> np.ndarray:
+    """Each node's key (int64) for NetGraph's top-down local passes, replaying their data flow on hashes: a
+    leaf is its id and value; an internal node starts as its type, and each stage of each pass mixes in the keys
+    its tokens hold at that point (its leaves and parents, with their edge labels), as the forward does. Equal
+    keys give equal local-pass outputs, so siblings and the rest of the state never enter a node's key."""
+    u = lambda a: np.asarray(a, np.int64).astype(np.uint64)
+    with np.errstate(over="ignore"):
+        k = np.where(node_type == NodeType.LEAF, _mix(_mix(u(ids)) ^ u(values)), _mix(u(node_type) + np.uint64(1 << 40)))
+        for _ in range(passes):
+            for _, nodes, c, lbl, seg in plan.down_stages:
+                nodes, c, lbl, seg = (x.numpy() for x in (nodes, c, lbl, seg))
+                agg = np.zeros(len(nodes), np.uint64)
+                np.add.at(agg, seg, _mix(k[c] ^ _mix(u(lbl) + np.uint64(1 << 41))))
+                k[nodes] = _mix(k[nodes] ^ _mix(agg))
+    return k.view(np.int64)
+
+
+def cached_plan(plan, slot: torch.Tensor, compute: torch.Tensor):
+    """``plan`` (built on the CPU, without a cache) with its top-down stages split as NetGraph's forward reads
+    them with a node cache: each stage computes only its ``compute`` nodes (writing their slots) and reads the
+    rest from their slots."""
+    stages = []
+    for name, nodes, c, lbl, seg in plan.down_stages:
+        keep = compute[nodes]
+        tokens = keep[seg]
+        at = torch.cumsum(keep.long(), 0) - 1
+        run, rest = nodes[keep], nodes[~keep]
+        stages.append((name, run, c[tokens], lbl[tokens], at[seg[tokens]], slot[run], rest, slot[rest]))
+    return plan._replace(down_stages=stages)
+
+
 class MageZeroNet:
     """NetGraph with its leaf and edge-label vocabs and their state counts."""
 
@@ -128,14 +168,24 @@ class MageZeroNet:
         self.grow(*grown)
         return (len(self.vocab), len(self.edge_vocab)) != before
 
-    def forward(self, d: SimpleNamespace):
-        """NetGraph's outputs on a prepared batch: (priority, target) per node, use logits per state, value."""
+    def forward(self, d: SimpleNamespace, cache: "mz_cache.NodeCache | None" = None):
+        """NetGraph's outputs on a prepared batch: (priority, target) per node, use logits per state, value.
+        With ``cache`` (scoring only), the local passes run only on nodes whose key (``down_keys``) it lacks."""
         node_row, edge_row = mz_dataset.map_ids(d.ids, d.node_type, d.edge_label, self.vocab, self.edge_vocab)
         node_row[np.isin(d.ids, list(DROPPED)) & (d.node_type == NodeType.LEAF)] = -1
         t = lambda x: torch.from_numpy(np.ascontiguousarray(x, np.int64))
         state = mz_dataset.states_of(d.edge_offsets)
         g = mz_model.Graphs(t(d.node_type), t(node_row), t(d.values), t(d.offsets), t(d.edge_child + d.offsets[state]),
                             t(d.edge_parent + d.offsets[state]), t(edge_row))
+        if cache is not None:
+            plan = self.net.plan(g)
+            slot, compute = cache.lookup(d.node_type, down_keys(d.ids, d.values, d.node_type, plan, len(self.net.local_layers)))
+            try:
+                out = self.net(g.to(self.device), cached_plan(plan, slot, compute).to(self.device), cache.table)
+            except Exception:
+                cache.clear()  # the lookup's new slots were not written
+                raise
+            return out[:4]
         on_cpu = not torch.is_grad_enabled() and d.N <= CPU_PLAN_MAX
         plan = self.net.plan(g).to(self.device) if on_cpu else None
         priority, target, use, value = self.net(g.to(self.device), plan)[:4]
