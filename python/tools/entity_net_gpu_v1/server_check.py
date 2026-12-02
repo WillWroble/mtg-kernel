@@ -131,20 +131,18 @@ def main() -> int:
     prep_scores = server.score_batch(model, {"state": state}, packed(prepared(real)), 256)
     assert all(np.allclose(prep_scores[k], raw_scores[k], atol=1e-5) for k in raw_scores)  # CUDA sums vary in the last bit
     real_rows = [{"selected": 0, "advantage": 1.0, "value_target": 1.0, "first": 1.0} for _ in real]
-    trained, nets = [], []
+    trained = []
     for arrays in (packed(real), packed(prepared(real))):
         model.load(fresh, (tmp / "c0").read_bytes())
         torch.manual_seed(0)  # the same leaf dropout
         trained.append(server.train(model, {"state": fresh, "out": str(tmp / "p"), "lr": 1e-3,
                                             "value_coefficient": 0.5, "batch": len(real), "rows": real_rows}, arrays))
-        nets.append(model.get(trained[-1]["state"]).net.net.state_dict())
-    # The same batch reaches the net, so the same loss and step, to the backward's own run-to-run noise
-    # (two raw runs differ by ~1e-5 too).
+    # The same batch reaches the net, so the same loss to the GPU sums' own run-to-run noise. (The stepped
+    # weights are not compared: that noise can flip a tiny gradient's sign, which Adam turns into a full step.)
     a, b = mz.batch(real), mz.batch(prepared(real))
     assert all(np.array_equal(getattr(a, k), getattr(b, k)) for k in vars(a))
     assert all(np.isclose(trained[0][k], trained[1][k], atol=1e-5) for k in trained[0]
                if isinstance(trained[0][k], float)), trained
-    assert all(torch.allclose(nets[0][k], nets[1][k], atol=1e-4) for k in nets[0])
     print(f"preprocessed states score and train as raw ones ({len(real)} states, loss {trained[0]['loss']:.4f})")
     return 0
 
