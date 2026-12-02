@@ -171,8 +171,9 @@ def chunks(states: list[dict]) -> list[tuple[int, int]]:
     return out
 
 
-def outputs(net: mz.MageZeroNet, states: list[dict], cache=None):
-    d = mz.prepare(states)
+def outputs(net: mz.MageZeroNet, states: list[dict], cache=None, d=None):
+    """The states' (logits, ranges, values); ``d``: the states already through ``mz.prepare``."""
+    d = mz.prepare(states) if d is None else d
     out = net.forward(d, cache)
     logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
     if LOGIT_CAP:
@@ -212,14 +213,18 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     states, rows, batch = packed_states(arrays), header["rows"], header["batch"]
     t0 = time.perf_counter()
     moments = held.moments()
-    if held.net.count(mz.prepare(states)):
+    # Each chunk prepared once, for the counts and its forward (preparing the whole batch at once costs
+    # more than linearly: half a 320-game update's step).
+    spans = chunks(states)
+    parts = [mz.prepare(states[lo:hi]) for lo, hi in spans]
+    if held.net.count(mz.merged(parts)):
         held.regrow_optimizer(moments)
     held.net.net.train()
     held.opt.zero_grad(set_to_none=True)
     policy_term = value_term = 0.0
     coefficient = header["value_coefficient"]
-    for lo, hi in chunks(states):
-        logits, ranges, values = outputs(held.net, states[lo:hi])
+    for (lo, hi), d in zip(spans, parts):
+        logits, ranges, values = outputs(held.net, states[lo:hi], d=d)
         policy, value, _ = gae_terms(logits.float(), values.float(), ranges, rows[lo:hi], batch)
         (policy + coefficient * value).backward()
         policy_term, value_term = policy_term + policy.item(), value_term + value.item()

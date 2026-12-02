@@ -89,6 +89,18 @@ def prepare(states: list[dict]) -> SimpleNamespace:
     return d
 
 
+def merged(parts: list[SimpleNamespace]) -> SimpleNamespace:
+    """Prepared batches as one, for ``MageZeroNet.count``: their nodes' ids and types, edge labels and
+    offsets, in order. Preprocessing is per state, so this equals preparing all their states at once."""
+    def shifted(key):
+        base = np.cumsum([0] + [p.__dict__[key][-1] for p in parts[:-1]])
+        return np.concatenate([[0]] + [p.__dict__[key][1:] + b for p, b in zip(parts, base)])
+
+    cat = lambda key: np.concatenate([p.__dict__[key] for p in parts])
+    return SimpleNamespace(ids=cat("ids"), node_type=cat("node_type"), edge_label=cat("edge_label"),
+                           offsets=shifted("offsets"), edge_offsets=shifted("edge_offsets"))
+
+
 def _mix(x: np.ndarray) -> np.ndarray:
     """splitmix64's finalizer, elementwise on uint64."""
     x = x + np.uint64(0x9E3779B97F4A7C15)
