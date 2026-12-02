@@ -43,7 +43,8 @@
 # --logit-cap; default 0, none).
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
-# once (rollback_entities): it then trains again from block N+1.
+# (0: its fresh source) once (rollback_entities): it then trains again from
+# block N+1.
 set -euo pipefail
 
 MAGEZERO_COMMIT=ee6876b
@@ -160,7 +161,7 @@ PY
 rollback_entities() {
     local n=$1 before="$ROOT/before-rollback-$1" item b
     [ -e "$before/rolled-back" ] && return 0
-    [ -e "$ROOT/entities/$(printf block-%02d "$n")/completion.json" ] || {
+    [ "$n" = 0 ] || [ -e "$ROOT/entities/$(printf block-%02d "$n")/completion.json" ] || {
         echo "the entities arm has no finished block $n to roll back to" >&2
         return 1
     }
