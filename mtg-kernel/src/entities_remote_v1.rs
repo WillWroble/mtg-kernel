@@ -14,7 +14,7 @@
 //! thread keeps one connection.
 //!
 //! Scores batch here, not on the server: collection threads hand their
-//! graphs to [`BATCHERS_V1`] batcher threads, which send each batch as one
+//! graphs to [`BATCHERS_V1`] (`MTG_ENTITIES_BATCHERS`) batcher threads, which send each batch as one
 //! packed `score_batch` (one request per batch instead of one per decision,
 //! so the server's Python threads do not contend per decision). A batcher
 //! takes what is waiting, and what arrives within `MTG_ENTITIES_BATCH_WAIT_US`
@@ -177,7 +177,8 @@ fn jobs_v1() -> &'static Sender<ScoreJobV1> {
         let (jobs, queue) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
         let wait = std::env::var("MTG_ENTITIES_BATCH_WAIT_US").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-        for _ in 0..BATCHERS_V1 {
+        let batchers = std::env::var("MTG_ENTITIES_BATCHERS").ok().and_then(|v| v.parse().ok()).unwrap_or(BATCHERS_V1);
+        for _ in 0..batchers {
             let queue = Arc::clone(&queue);
             std::thread::spawn(move || batcher_v1(&queue, Duration::from_micros(wait)));
         }
