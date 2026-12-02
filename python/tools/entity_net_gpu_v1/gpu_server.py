@@ -68,7 +68,8 @@ class Held:
     def __init__(self, raw: bytes, device: str):
         if raw[:len(MAGIC)] != MAGIC:
             raise ValueError("not a MageZero container")
-        saved = torch.load(io.BytesIO(raw[len(MAGIC):]), map_location=device, weights_only=False)
+        # On the CPU first: the vocabs go to numpy; the net and Adam then copy to the device.
+        saved = torch.load(io.BytesIO(raw[len(MAGIC):]), map_location="cpu", weights_only=False)
         self.net = mz.MageZeroNet(device)
         self.net.load_state_dict(saved["net"])
         self.step = saved["step"]
