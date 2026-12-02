@@ -422,3 +422,9 @@ The previous loop selected only the heads present in the batch. The new expressi
 ### Open · Low · Preprocessing silently truncates a surplus edge child
 
 `prepare_v1` zips three edge arrays, then checks the resulting count against only the parent and label lengths. Two child indices with one parent and one label therefore pass validation and lose the trailing child. Check all three lengths before zipping and test each array independently with an extra element. [Edge validation](https://github.com/WillWroble/mtg-kernel/blob/60e3456f91/mtg-kernel/src/xmage_graph_v1/magezero_prepare.rs#L120-L134)
+
+## Follow-up review through `f061497a4eaa7a91f906a0aaba90650198485a09`
+
+### Open · Medium · Raw and preprocessed training can diverge after the parity check’s last assertion
+
+The revised check compares input arrays and floating-point losses, all computed before Adam steps. Its float-only filter also skips the integer `leaf_rows` and `edge_rows` counts previously checked exactly. A prepared-only regression that skips the optimizer step could now pass. Keep the CUDA loss tolerance, compare vocabulary counts exactly, and check the two resulting containers for equal optimizer step counters and matching sets of parameters with Adam state. A mixed-head update followed by a priority-only update would also exercise the earlier absent-head finding, which remains open. The changed script passed Python compilation. PyTorch was unavailable here, so I did not run the CUDA check. [Parity assertions](https://github.com/WillWroble/mtg-kernel/blob/f061497a4e/python/tools/entity_net_gpu_v1/server_check.py#L134-L146) · [Training reply](https://github.com/WillWroble/mtg-kernel/blob/f061497a4e/python/tools/entity_net_gpu_v1/gpu_server.py#L208-L226)
