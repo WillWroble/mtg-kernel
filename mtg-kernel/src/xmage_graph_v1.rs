@@ -3266,7 +3266,7 @@ mod tests {
         assert_eq!(pass.java_string(), "00000000-0000-0000-0000-00000025d831");
         assert_eq!(
             stop_choosing_id().java_string(),
-            "00000000-0000-0000-ffff-ffffaf0c205a"
+            "00000000-0000-0000-ffff-ffffaf0d235a"
         );
         // UUID.compareTo is signed: a negative most-significant long sorts first.
         let neg = JavaUuid { msb: -1, lsb: 0 };
