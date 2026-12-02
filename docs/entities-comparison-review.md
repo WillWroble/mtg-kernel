@@ -444,3 +444,11 @@ The x-graph server applies its process-wide cap during scoring and training. The
 ### Open · Medium · Every batch group loses its persistent socket connection
 
 The shared batcher now starts a scoped thread for every group, even when there is one group and one replica. The socket cache is thread-local, so that thread connects, sends one request, then exits and drops the socket. The Python server also starts a handler thread for the new connection. Keep the single-group case on the batcher thread and use persistent workers for parallel groups. Verify repeated batches reuse connections with an accept counter. This follows from the thread lifetimes in source. Throughput was not measured. [Batch dispatch](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/mtg-kernel/src/entities_remote_v1.rs#L209-L225) · [Socket cache](https://github.com/WillWroble/mtg-kernel/blob/63e3e1d0df/mtg-kernel/src/entities_remote_v1.rs#L58-L82)
+
+## Follow-up review through `529db60a01569ee622ad1eeba03f95ecc656ca36`
+
+**Socket reuse partially resolved.** A single scoring group now runs on the persistent batcher thread and reuses its connection. Multiple groups still run on new threads for each batch. [Dispatch](https://github.com/WillWroble/mtg-kernel/blob/529db60a01/mtg-kernel/src/entities_remote_v1.rs#L219-L231)
+
+### Open · Medium · A batch that exceeds the node cache can stop collection
+
+With caching enabled, every scoring batch calls the pinned MageZero cache’s `lookup`. That cache needs a distinct slot for every unique internal-node key in the batch. For example, a one-slot cache cannot serve a graph containing both a root and a player. The lookup fails before the forward pass, and the server returns an error even though the same graph can score uncached. Fall back to uncached scoring when the batch cannot fit. Add a one-slot regression that compares logits and values against uncached scoring, then checks that a subsequent request succeeds. The existing check uses 4,096 slots. I verified the capacity behavior in source and compiled the changed Python files. CUDA parity was not run. [Scoring path](https://github.com/WillWroble/mtg-kernel/blob/529db60a01/python/tools/entity_net_gpu_v1/entity_net.py#L180-L190) · [Pinned cache implementation](https://github.com/WillWroble/magezero/blob/ee6876b/src/magezero/cache.py#L29-L62)
