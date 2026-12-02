@@ -452,3 +452,15 @@ The shared batcher now starts a scoped thread for every group, even when there i
 ### Open · Medium · A batch that exceeds the node cache can stop collection
 
 With caching enabled, every scoring batch calls the pinned MageZero cache’s `lookup`. That cache needs a distinct slot for every unique internal-node key in the batch. For example, a one-slot cache cannot serve a graph containing both a root and a player. The lookup fails before the forward pass, and the server returns an error even though the same graph can score uncached. Fall back to uncached scoring when the batch cannot fit. Add a one-slot regression that compares logits and values against uncached scoring, then checks that a subsequent request succeeds. The existing check uses 4,096 slots. I verified the capacity behavior in source and compiled the changed Python files. CUDA parity was not run. [Scoring path](https://github.com/WillWroble/mtg-kernel/blob/529db60a01/python/tools/entity_net_gpu_v1/entity_net.py#L180-L190) · [Pinned cache implementation](https://github.com/WillWroble/magezero/blob/ee6876b/src/magezero/cache.py#L29-L62)
+
+## Follow-up review through `c27eeb1900767cad06b4aa200bd8a7b1773606ea`
+
+### Open · Medium · A zero batcher count disables GPU scoring without a configuration error
+
+`MTG_ENTITIES_BATCHERS=0` parses successfully. The initialization loop then spawns no workers and drops the queue receiver. The first score request returns “GPU batcher stopped,” and the process keeps that disconnected sender in its once-initialized queue. Validate the setting as a positive count before collection starts and name the variable in the error. Cover unset, zero, and one worker. [Worker creation](https://github.com/WillWroble/mtg-kernel/blob/c27eeb1900/mtg-kernel/src/entities_remote_v1.rs#L174-L187) · [Score submission](https://github.com/WillWroble/mtg-kernel/blob/c27eeb1900/mtg-kernel/src/entities_remote_v1.rs#L305-L306)
+
+### Open · Medium · The GPU image makes its shared Rust executables writable by every user
+
+The image recursively grants write permission to all users on both Cargo and rustup, including the compiler and tools used by later builds. On a workstation container shared across user IDs, one user can inadvertently replace the toolchain another user relies on. Keep installed executables and toolchains root-owned and read-only for other users. Give each build user a writable Cargo home or mount a dedicated cache. Verify a non-root build can fetch dependencies while installed compiler binaries stay read-only. [Image setup](https://github.com/WillWroble/mtg-kernel/blob/c27eeb1900/docker/entities-gpu.Dockerfile#L24-L28)
+
+The changed Python modules compiled and the diff passed its whitespace check. I traced the merged chunk offsets into vocabulary counting in source. The scoring cache still has no fallback for a batch that exceeds capacity. I did not build the Docker image or run GPU training.
