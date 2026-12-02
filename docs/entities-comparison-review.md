@@ -398,3 +398,15 @@ MageZero replaces the embedding parameter when it grows a table. After growth, `
 ### Open · Medium · The MageZero socket accepts unrestricted checkpoint deserialization
 
 The load path checks a digest supplied by the same caller that supplies the bytes, then calls `torch.load(..., weights_only=False)`. Any client allowed to submit a checkpoint is therefore trusted to execute Python in the server process. Use the restricted weights-only loader and serialize vocabulary metadata as supported primitive or tensor types. Verify a real checkpoint round trip and rejection of unsupported object types. [Checkpoint loader](https://github.com/WillWroble/mtg-kernel/blob/0c9a48aa09/python/tools/magezero_gpu_v1/mz_server.py#L67-L76)
+
+## Follow-up review through `a243b7b07dac0433b89e459504d398d2e29762c0`
+
+All 13 comparison and launcher tests passed. The Adam transfer fix captures moments by parameter name before replacing the embedding. I verified that ordering in source. The archived-seat deletion and unrestricted checkpoint loader findings remain open. The Rust and CUDA paths were reviewed in source only.
+
+### Open · Medium · Evaluation reuse ignores the requested combat rules
+
+With the three-game seat fixture I collected a legacy panel, disabled collection, then requested XMage combat for the same pair, seat and directory. The second call returned the legacy games. The requested mode changes the episode configuration but leaves the IDs used for reuse unchanged. Include combat mode in the saved panel identity and check it on both receipt and score reuse. Treat older panels with no mode as legacy. Test both mode changes with identical checkpoint pins. [Seat reuse](https://github.com/WillWroble/mtg-kernel/blob/a243b7b07d/python/tools/entities_compare_v1.py#L233-L251)
+
+### Open · Medium · Concurrent x-graph scoring retries can resend the same checkpoint
+
+After a batched score misses an evicted state, each waiting collection worker can independently observe the state missing and upload a full copy before the first load completes. The server serializes those loads, so later workers can wait through repeated deserialization of identical bytes. Coordinate uploads per server and state, then repeat the held check inside that lock, as the net-8 client does. A fake server that delays the first load should observe one upload when several score requests recover together. [X-graph retry](https://github.com/WillWroble/mtg-kernel/blob/a243b7b07d/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L178-L186) · [Upload check](https://github.com/WillWroble/mtg-kernel/blob/a243b7b07d/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L237-L244)
