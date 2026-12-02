@@ -1,11 +1,13 @@
 """Where the GPU server's scoring time goes, by stage, on real kernel graphs
 (docs/xmage-graph-samples/json): MageZero's preprocessing (hide the
 opponent's hand, entity flattening), vocab mapping and batching, NetGraph's
-plan, the forward, and reading the candidates' logits.
+plan, the forward, and reading the candidates' logits. Both request paths:
+"raw" states preprocessed on the server, and "prepared" states, preprocessed
+by the kernel, whose "prepare" stage is only concatenation.
 
     MAGEZERO_SRC=.../src/magezero python bench_server.py [--device cuda] [--batches 1,16,64,160]
 
-Prints one JSON line per batch size: milliseconds per batch for each stage.
+Prints one JSON line per batch size and path: milliseconds per batch for each stage.
 """
 from __future__ import annotations
 
@@ -19,6 +21,17 @@ import numpy as np
 import torch
 
 import entity_net as mz
+
+
+def unbatch(d) -> list[dict]:
+    """A prepared batch split back into prepared states (with ``node_type``), as the kernel sends them."""
+    states = []
+    for k in range(d.N):
+        n, e, c = (slice(o[k], o[k + 1]) for o in (d.offsets, d.edge_offsets, d.cand_offsets))
+        states.append({"ids": d.ids[n], "values": d.values[n], "node_type": d.node_type[n],
+                       "edge_child": d.edge_child[e], "edge_parent": d.edge_parent[e], "edge_label": d.edge_label[e],
+                       "candidates": d.cand_node[c]})
+    return states
 
 
 def load_states() -> list[dict]:
@@ -39,6 +52,8 @@ def main() -> int:
     parser.add_argument("--reps", type=int, default=20)
     args = parser.parse_args()
     samples = load_states()
+    # as the kernel sends them
+    prepared = [{**p, "decision_type": s["decision_type"]} for p, s in zip(unbatch(mz.prepare(samples)), samples)]
     net = mz.MageZeroNet(args.device)
     # a vocab as after a few updates: every id in the samples has a row
     d0 = mz.prepare(samples)
@@ -47,12 +62,13 @@ def main() -> int:
     cuda = args.device.startswith("cuda")
     sync = torch.cuda.synchronize if cuda else (lambda: None)
     rng = np.random.default_rng(0)
-    for size in (int(b) for b in args.batches.split(",")):
+    for size, (path, pool) in ((int(b), p) for b in args.batches.split(",")
+                               for p in (("raw", samples), ("prepared", prepared))):
         stages = dict.fromkeys(("prepare", "map_and_batch", "plan", "forward", "logits"), 0.0)
         for rep in range(args.reps + 1):
-            states = [samples[i] for i in rng.integers(0, len(samples), size)]
+            states = [pool[i] for i in rng.integers(0, len(pool), size)]
             t0 = time.perf_counter()
-            d = mz.prepare(states)
+            d = mz.batch(states)
             t1 = time.perf_counter()
             node_row, edge_row = mz.mz_dataset.map_ids(d.ids, d.node_type, d.edge_label, net.vocab, net.edge_vocab)
             t = lambda x: torch.from_numpy(np.ascontiguousarray(x, np.int64))
@@ -77,7 +93,7 @@ def main() -> int:
                     stages[k] += v
         ms = {k: round(1e3 * v / args.reps, 2) for k, v in stages.items()}
         total = sum(ms.values())
-        print(json.dumps({"device": args.device, "batch": size, "ms_per_batch": ms, "total_ms": round(total, 2),
+        print(json.dumps({"device": args.device, "path": path, "batch": size, "ms_per_batch": ms, "total_ms": round(total, 2),
                           "states_per_s": round(1e3 * size / total), "nodes_per_state": round(len(d.ids) / size)}),
               flush=True)
     return 0

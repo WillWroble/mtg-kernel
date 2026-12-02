@@ -70,6 +70,8 @@ def packed_states(arrays: dict) -> list[dict]:
         states.append({"ids": arrays["ids"][n], "values": arrays["values"][n], "edge_child": arrays["edge_child"][e],
                        "edge_parent": arrays["edge_parent"][e], "edge_label": arrays["edge_label"][e],
                        "candidates": arrays["candidates"][c], "decision_type": int(arrays["decision_types"][k])})
+        if "node_type" in arrays:  # prepared by the kernel (xmage_graph_v1::prepare_v1)
+            states[-1]["node_type"] = arrays["node_type"][n]
     return states
 
 
@@ -161,7 +163,8 @@ def chunks(states: list[dict]) -> list[tuple[int, int]]:
     out, lo, nodes, pairs = [], 0, 0, 0
     for k, s in enumerate(states):
         n = len(s["ids"])
-        w = 1 + int(np.count_nonzero(mz.mz_dataset.node_types(np.asarray(s["ids"], np.int64)) != mz.NodeType.LEAF))
+        types = s["node_type"] if "node_type" in s else mz.mz_dataset.node_types(np.asarray(s["ids"], np.int64))
+        w = 1 + int(np.count_nonzero(types != mz.NodeType.LEAF))
         if k > lo and (nodes + n > TRAIN_NODES or pairs + w * w > TRAIN_PAIRS):
             out.append((lo, k))
             lo, nodes, pairs = k, 0, 0
@@ -173,7 +176,7 @@ def chunks(states: list[dict]) -> list[tuple[int, int]]:
 
 def outputs(net: mz.MageZeroNet, states: list[dict], cache=None, d=None):
     """The states' (logits, ranges, values); ``d``: the states already through ``mz.prepare``."""
-    d = mz.prepare(states) if d is None else d
+    d = mz.batch(states) if d is None else d
     out = net.forward(d, cache)
     logits, ranges = net.logits(d, [s["decision_type"] for s in states], out)
     if LOGIT_CAP:
@@ -216,7 +219,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     # Each chunk prepared once, for the counts and its forward (preparing the whole batch at once costs
     # more than linearly: half a 320-game update's step).
     spans = chunks(states)
-    parts = [mz.prepare(states[lo:hi]) for lo, hi in spans]
+    parts = [mz.batch(states[lo:hi]) for lo, hi in spans]
     if held.net.count(mz.merged(parts)):
         held.regrow_optimizer(moments)
     held.net.net.train()

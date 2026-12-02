@@ -24,6 +24,7 @@ import torch
 
 import entity_net as mz
 import gpu_server as server
+from bench_server import load_states, unbatch
 from magezero_check import sample
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -43,6 +44,11 @@ def request(path: str, header: dict, arrays: dict | None = None) -> dict:
     return reply
 
 
+def prepared(states: list[dict]) -> list[dict]:
+    """The states through MageZero's preprocessing, as the kernel sends them."""
+    return [{**p, "decision_type": s["decision_type"]} for p, s in zip(unbatch(mz.prepare(states)), states)]
+
+
 def packed(states: list[dict]) -> dict:
     cat = lambda k: np.concatenate([np.asarray(s[k], "<i4") for s in states])
     offsets = lambda k: np.concatenate([[0], np.cumsum([len(s[k]) for s in states])]).astype("<i8")
@@ -50,7 +56,9 @@ def packed(states: list[dict]) -> dict:
             "edge_parent": cat("edge_parent"), "edge_label": cat("edge_label"), "candidates": cat("candidates"),
             "node_offsets": offsets("ids"), "edge_offsets": offsets("edge_child"),
             "candidate_offsets": offsets("candidates"),
-            "decision_types": np.array([s["decision_type"] for s in states], "<i4")}
+            "decision_types": np.array([s["decision_type"] for s in states], "<i4"),
+            **({"node_type": np.concatenate([np.asarray(s["node_type"], "i1") for s in states])}
+               if mz.is_prepared(states) else {})}
 
 
 def main() -> int:
@@ -113,6 +121,26 @@ def main() -> int:
     held = model.get(state)
     assert reply["leaf_rows"] > 1 and int(held.opt.state[held.net.net.embedding.weight]["step"]) == held.step == 4
     print("a grown table keeps its Adam step count")
+
+    # Preprocessed states (the kernel's path) score and train as the same states raw.
+    real = states + load_states()
+    raw_scores = server.score_batch(model, {"state": state}, packed(real), 256)
+    prep_scores = server.score_batch(model, {"state": state}, packed(prepared(real)), 256)
+    assert all(np.allclose(prep_scores[k], raw_scores[k], atol=1e-5) for k in raw_scores)  # CUDA sums vary in the last bit
+    real_rows = [{"selected": 0, "advantage": 1.0, "value_target": 1.0, "first": 1.0} for _ in real]
+    trained = []
+    for arrays in (packed(real), packed(prepared(real))):
+        model.load(fresh, (tmp / "c0").read_bytes())
+        torch.manual_seed(0)  # the same leaf dropout
+        trained.append(server.train(model, {"state": fresh, "out": str(tmp / "p"), "lr": 1e-3,
+                                            "value_coefficient": 0.5, "batch": len(real), "rows": real_rows}, arrays))
+    # The same batch reaches the net, so the same loss to the GPU sums' own run-to-run noise. (The stepped
+    # weights are not compared: that noise can flip a tiny gradient's sign, which Adam turns into a full step.)
+    a, b = mz.batch(real), mz.batch(prepared(real))
+    assert all(np.array_equal(getattr(a, k), getattr(b, k)) for k in vars(a))
+    assert all(np.isclose(trained[0][k], trained[1][k], atol=1e-5) for k in trained[0]
+               if isinstance(trained[0][k], float)), trained
+    print(f"preprocessed states score and train as raw ones ({len(real)} states, loss {trained[0]['loss']:.4f})")
 
     # The node cache scores as the full forward: cold, repeated, and with one leaf changed per state (only its
     # node and those below it recompute).

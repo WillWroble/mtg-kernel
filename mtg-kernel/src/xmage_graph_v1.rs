@@ -3209,6 +3209,9 @@ fn is_type_name(name: &str) -> bool {
     )
 }
 
+mod magezero_prepare;
+pub use magezero_prepare::{prepare_v1, PreparedGraphV1};
+
 #[cfg(test)]
 mod original_v1;
 

@@ -56,17 +56,31 @@ CPU_PLAN_MAX = int(os.environ.get("XGRAPH_CPU_PLAN_MAX", 32))
 
 
 def concat(states: list[dict]) -> SimpleNamespace:
-    """The states as one batch, in ``H5Graphs``' layout (edges and candidates local to their state)."""
+    """The states as one batch, in ``H5Graphs``' layout (edges and candidates local to their state).
+    Node types are the states' own when given (prepared states), else ``dataset.node_types``."""
     count = lambda key: np.array([len(s[key]) for s in states], np.int64)
     offsets = lambda key: np.concatenate([[0], np.cumsum(count(key))])
     cat = lambda key, dtype: np.concatenate([np.asarray(s[key], dtype) for s in states]) if states \
         else np.empty(0, dtype)
     ids = cat("ids", np.int64)
+    node_type = cat("node_type", np.int8) if is_prepared(states) else mz_dataset.node_types(ids)
     return SimpleNamespace(N=len(states), ids=ids, values=cat("values", np.int64),
-                           node_type=mz_dataset.node_types(ids), offsets=offsets("ids"),
+                           node_type=node_type, offsets=offsets("ids"),
                            edge_child=cat("edge_child", np.int64), edge_parent=cat("edge_parent", np.int64),
                            edge_label=cat("edge_label", np.int64), edge_offsets=offsets("edge_child"),
                            cand_node=cat("candidates", np.int64), cand_offsets=offsets("candidates"))
+
+
+def is_prepared(states: list[dict]) -> bool:
+    """Whether the states come preprocessed (with ``node_type``): the kernel's
+    port of ``prepare`` (``xmage_graph_v1::prepare_v1``, checked against it by
+    scripts/xmage_graph_prepare_parity_v1.py)."""
+    return bool(states) and "node_type" in states[0]
+
+
+def batch(states: list[dict]) -> SimpleNamespace:
+    """The states as NetGraph's batch: prepared states as they are, raw ones through ``prepare``."""
+    return concat(states) if is_prepared(states) else prepare(states)
 
 
 def prepare(states: list[dict]) -> SimpleNamespace:
