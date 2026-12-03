@@ -1,5 +1,6 @@
 """seat_trajectories: verify a panel before publishing its scores and retiring its full games."""
 import functools
+from collections import Counter
 import hashlib
 import http.server
 import json
@@ -163,6 +164,60 @@ class XGraphModeTests(unittest.TestCase):
         self.assertEqual(compare.source_key("entities", "xgraph"), "xgraph")
         self.assertEqual(compare.source_key("net8", "xgraph"), "net8")
         self.assertEqual(compare.source_key("entities", "entities"), "entities")
+
+
+class OpponentTests(unittest.TestCase):
+    """--fixed-source and --previous-block-opponent: which net each game's opponent is."""
+
+    def config(self, **kwargs):
+        decks = Path(compare.__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
+        return compare.block_config({"id": "learner"}, {"id": "a48"}, 1, decks, 1, Path("/tmp/native"), 162,
+                                    **kwargs)
+
+    def kinds(self, config):
+        return Counter(str(e["opponent"]) for it in config["iterations"] for e in it["episodes"])
+
+    def test_the_default_keeps_the_baseline_mix(self):
+        config = self.config()
+        self.assertEqual(config["opponents"], [{"id": compare.FIXED_ID, "source": {"id": "a48"}}])
+        self.assertEqual(self.kinds(config), Counter({"{'kind': 'current'}": 486, "{'kind': 'initial'}": 810,
+                                                      f"{{'kind': 'fixed', 'id': '{compare.FIXED_ID}'}}": 324}))
+
+    def test_the_previous_block_plays_the_block_start_games(self):
+        config = self.config(fixed_id="a48", previous={"id": "previous"})
+        self.assertEqual(len(config["iterations"]), 1)
+        self.assertEqual(config["opponents"], [{"id": "a48", "source": {"id": "a48"}},
+                                               {"id": compare.PREVIOUS_ID, "source": {"id": "previous"}}])
+        self.assertEqual(self.kinds(config), Counter({"{'kind': 'current'}": 486,
+                                                      f"{{'kind': 'fixed', 'id': '{compare.PREVIOUS_ID}'}}": 810,
+                                                      "{'kind': 'fixed', 'id': 'a48'}": 324}))
+
+    def test_each_block_plays_the_one_before_its_start(self):
+        """Blocks 1 and 2 play the fresh net as their previous block, block 3 block 1's final checkpoint."""
+        seen = []
+        root = Path(tempfile.mkdtemp())
+
+        def block_config(source, fixed, block, *args):
+            seen.append((block, source.get("checkpoint"), args[-1]))
+            return {"block": block}
+
+        def resumed(command):
+            native = root / "entities" / f"block-{len(seen):02d}"
+            native.mkdir(parents=True)
+            (native / "completion.json").write_text("{}")
+            return True
+
+        sources = {"entities": {"id": "fresh"}, "a48": {"id": "a48"}}
+        (root / "sources.json").write_text(json.dumps(sources))
+        with mock.patch.object(compare, "block_config", block_config), \
+                mock.patch.object(compare, "resumed", resumed), \
+                mock.patch.object(compare, "prune_block", lambda native: None), \
+                mock.patch.object(compare, "final_checkpoint", lambda native: native.name):
+            compare.main(["run", "--sources", str(root / "sources.json"), "--arm", "entities", "--blocks", "3",
+                          "--root", str(root), "--workers", "1", "--binary", "/bin/true", "--fixed-source", "a48",
+                          "--previous-block-opponent"])
+        self.assertEqual(seen, [(1, None, {"id": "fresh"}), (2, "block-01", {"id": "fresh"}),
+                                (3, "block-02", {"id": "fresh", "checkpoint": "block-01"})])
 
 
 class MirrorTests(unittest.TestCase):

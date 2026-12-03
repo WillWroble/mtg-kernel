@@ -21,7 +21,12 @@ CLI:
       --workers W --binary PATH [--max-new-iterations K] [--merge M]
       [--learning-rate LR] [--preparation-workers P]
       [--max-batch-mebibytes MIB] [--max-prepared-mebibytes MIB] [--driver-arg ARG]...
-      [--learner entities|xgraph]
+      [--learner entities|xgraph] [--fixed-source KEY] [--previous-block-opponent]
+  (``--fixed-source``: the sources entry of the fixed opponent, net8 by
+  default (e.g. a48, made by ``rebind_card_db_v1``); with
+  ``--previous-block-opponent`` the baseline's block-start games play the
+  previous block's final checkpoint instead, for a lineage whose block is one
+  update, whose block start is the current net.)
   (``--learner xgraph``: the entities arm is the x-graph learner, MageZero's
   entity net on XMage graphs, source ``xgraph`` of ``entities_init_v1
   xsources``, and every episode of both arms and of the evaluation plays
@@ -46,7 +51,9 @@ CLI:
       normalized policy entropy over its decisions with a choice
       (``policy_entropy``: 0 always one action, 1 uniform; ``policy_entropy_at``:
       the same with both nets' logits divided by each of
-      ENTROPY_TEMPERATURES, from the same decisions). --tag TAG
+      ENTROPY_TEMPERATURES, from the same decisions). --arm net8 and
+      --opponent-source KEY evaluate the net-8 arm's block N, or with either
+      arm, against a sources entry (e.g. a48), in ROOT/eval-ARM-NN-KEY. --tag TAG
       suffixes the evaluation's directory, for a pairing played otherwise
       than its checkpoints say (e.g. at another temperature).
   mirror --url URL --root DIR --blocks N... --opponent-blocks K...
@@ -75,6 +82,7 @@ import nine_deck_baseline_v1 as ndb
 
 RUN = "r1"
 FIXED_ID = "fresh-net8"
+PREVIOUS_ID = "previous-block"
 
 
 def source_key(arm: str, learner: str) -> str:
@@ -104,7 +112,9 @@ def merge_iterations(config: dict, merge: int) -> None:
 def block_config(source: dict, fixed: dict, block: int, decks_path: Path, workers: int, native: Path,
                  merge: int = 1, learning_rate: float | None = None, preparation_workers: int = 1,
                  max_batch_mebibytes: int | None = None, max_prepared_mebibytes: int | None = None,
-                 combat: str | None = None) -> dict:
+                 combat: str | None = None, fixed_id: str = FIXED_ID, previous: dict | None = None) -> dict:
+    """``previous``: the source the baseline's block-start (``initial``) games
+    play instead, as a second fixed opponent (PREVIOUS_ID)."""
     config = ndb.block_config({
         "run": RUN, "block": block, "runtime_decks": str(decks_path), "initial_source": source,
         "fixed_opponent": fixed, "update_backend": {"kind": "cpu"}, "collection_workers": workers,
@@ -116,11 +126,16 @@ def block_config(source: dict, fixed: dict, block: int, decks_path: Path, worker
         config["max_trajectory_batch_mebibytes"] = max_batch_mebibytes
     if max_prepared_mebibytes is not None:
         config["max_prepared_tensor_mebibytes"] = max_prepared_mebibytes
-    config["opponents"][0]["id"] = FIXED_ID
+    config["opponents"][0]["id"] = fixed_id
+    if previous is not None:
+        config["opponents"].append({"id": PREVIOUS_ID, "source": previous})
     for iteration in config["iterations"]:
         for episode in iteration["episodes"]:
-            if episode["opponent"].get("kind") == "fixed":
-                episode["opponent"]["id"] = FIXED_ID
+            kind = episode["opponent"].get("kind")
+            if kind == "fixed":
+                episode["opponent"]["id"] = fixed_id
+            elif kind == "initial" and previous is not None:
+                episode["opponent"] = {"kind": "fixed", "id": PREVIOUS_ID}
         set_combat([entry["episode"] for entry in iteration["episodes"]], combat)
     return config
 
@@ -187,11 +202,12 @@ def restart(arm: str, block: int, path: Path, native: Path, reason: str) -> None
 
 def run(args: argparse.Namespace) -> None:
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
-    fresh, fixed = sources[source_key(args.arm, args.learner)], sources["net8"]
+    fresh, fixed = sources[source_key(args.arm, args.learner)], sources[args.fixed_source]
+    fixed_id = FIXED_ID if args.fixed_source == "net8" else args.fixed_source
     root = args.root.resolve() / args.arm
     root.mkdir(parents=True, exist_ok=True)
     decks = Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-    source = fresh
+    source = previous = fresh
     for block in range(1, args.blocks + 1):
         native = root / f"block-{block:02d}"
         if not (native / "completion.json").exists():
@@ -203,7 +219,8 @@ def run(args: argparse.Namespace) -> None:
             # build of another commit or tree).
             config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
                                   args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
-                                  args.max_prepared_mebibytes, combat_decisions(args.learner))
+                                  args.max_prepared_mebibytes, combat_decisions(args.learner), fixed_id,
+                                  previous if args.previous_block_opponent else None)
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
             if old is not None and old != config:
                 restart(args.arm, block, path, native, "changed config")
@@ -220,7 +237,7 @@ def run(args: argparse.Namespace) -> None:
             if limit:
                 return
         prune_block(native)
-        source = {**fresh, "checkpoint": final_checkpoint(native)}
+        previous, source = source, {**fresh, "checkpoint": final_checkpoint(native)}
         print(json.dumps({"arm": args.arm, "block": block, "final_checkpoint": source["checkpoint"]}), flush=True)
 
 
@@ -390,12 +407,18 @@ def evaluate(args: argparse.Namespace) -> None:
     against = args.blocks if args.opponent_blocks is None else args.opponent_blocks
     if args.blocks < 1 or against < 1:
         raise SystemExit(f"checkpoint blocks must be positive, not {args.blocks} and {against}")
-    learner = arm_source(sources, "entities", args.root, args.blocks, args.learner)
-    opponent = arm_source(sources, args.opponent_arm, args.root, against, args.learner)
-    # Any other pairing than a milestone's gets its own directory.
-    tag = "n" if args.opponent_arm == "net8" else "e"
-    milestone = against == args.blocks and args.opponent_arm == "net8"
-    name = f"eval-block-{args.blocks:02d}" if milestone else f"eval-e{args.blocks:02d}-{tag}{against:02d}"
+    learner = arm_source(sources, args.arm, args.root, args.blocks, args.learner)
+    if args.opponent_source is not None:
+        opponent, against_name = sources[args.opponent_source], args.opponent_source
+        name = f"eval-{args.arm}-{args.blocks:02d}-{args.opponent_source}"
+    elif args.arm != "entities":
+        raise SystemExit("an arm other than entities is evaluated against --opponent-source only")
+    else:
+        opponent, against_name = arm_source(sources, args.opponent_arm, args.root, against, args.learner), args.opponent_arm
+        # Any other pairing than a milestone's gets its own directory.
+        tag = "n" if args.opponent_arm == "net8" else "e"
+        milestone = against == args.blocks and args.opponent_arm == "net8"
+        name = f"eval-block-{args.blocks:02d}" if milestone else f"eval-e{args.blocks:02d}-{tag}{against:02d}"
     root = args.root.resolve() / (f"{name}-{args.tag}" if args.tag else name)
     root.mkdir(parents=True, exist_ok=True)
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
@@ -416,8 +439,8 @@ def evaluate(args: argparse.Namespace) -> None:
     expected = len(ndb.panel_cases())
     if len(scores) != expected:
         raise SystemExit(f"the panel has {len(scores)} games, not {expected}")
-    report = {f"entities_vs_{args.opponent_arm}": win_rate(scores),
-              "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
+    report = {f"{args.arm}_vs_{against_name}": win_rate(scores),
+              f"by_{args.arm}_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
     if all(count for _, count in entropy.values()):
         # By role: in entities self-play both sides are the entities arm.
         at = {str(t): {side: round(totals[i] / count, 4) for side, (totals, count) in entropy.items()}
@@ -480,6 +503,9 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--max-prepared-mebibytes", type=int)
     run_parser.add_argument("--driver-arg", action="append", default=[])
     run_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
+    run_parser.add_argument("--fixed-source", default="net8", help="the sources entry of the fixed opponent")
+    run_parser.add_argument("--previous-block-opponent", action="store_true",
+                            help="the block-start games play the previous block's final checkpoint")
     eval_parser = sub.add_parser("eval")
     eval_parser.add_argument("--sources", type=Path, required=True)
     eval_parser.add_argument("--blocks", type=int, required=True)
@@ -491,6 +517,9 @@ def main(argv: list[str] | None = None) -> int:
                              help="the opponent's block (default: the entities block)")
     eval_parser.add_argument("--opponent-arm", choices=("net8", "entities"), default="net8",
                              help="the opponent's arm (entities: an earlier entities checkpoint)")
+    eval_parser.add_argument("--arm", choices=("net8", "entities"), default="entities",
+                             help="the arm whose block-N checkpoint is evaluated")
+    eval_parser.add_argument("--opponent-source", help="a sources entry to play instead (e.g. a48)")
     eval_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
     eval_parser.add_argument("--tag", help="a suffix of the evaluation's directory")
     mirror_parser = sub.add_parser("mirror")
