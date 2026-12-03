@@ -153,6 +153,23 @@ def main() -> int:
             (a, _, va), (b, _, vb) = server.outputs(held.net, batch), server.outputs(held.net, batch, cache)
             assert torch.allclose(a, b, rtol=1e-4, atol=1e-5) and torch.allclose(va, vb, rtol=1e-4, atol=1e-5)
     print("the node cache scores as the full forward")
+
+    # CUDA graphs score as the eager forward: each state alone and together, replayed, and after a table grows
+    # (a new tensor, so the graphs are captured again).
+    if args.device.startswith("cuda"):
+        graphed = mz.Graphed(held.net.net)
+        with torch.no_grad():
+            for grow in (False, False, True):
+                if grow:
+                    held.net.grow([12345], [])
+                for batch in [[s] for s in real] + [real]:
+                    held.net.graphed = None
+                    a, _, va = server.outputs(held.net, batch)
+                    held.net.graphed = graphed
+                    b, _, vb = server.outputs(held.net, batch)
+                    assert torch.allclose(a, b, rtol=1e-4, atol=1e-5) and torch.allclose(va, vb, rtol=1e-4, atol=1e-5)
+        held.net.graphed = None
+        print(f"CUDA graphs score as the eager forward ({len(graphed.graphs)} shapes)")
     return 0
 
 

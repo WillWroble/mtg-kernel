@@ -53,6 +53,10 @@ KEEP_AFTER = 10
 # of GPU syncs) on the CPU, as MageZero's server does (its CPU_PLAN_MAX);
 # training always builds it on the device (its leaf dropout draws there).
 CPU_PLAN_MAX = int(os.environ.get("XGRAPH_CPU_PLAN_MAX", 32))
+# XGRAPH_CUDA_GRAPHS=1: those batches replay a CUDA graph of the forward (Graphed), one per padded shape, instead
+# of launching its ~700 small kernels one by one; at most GRAPHS_MAX shapes, past which they run as before.
+CUDA_GRAPHS = os.environ.get("XGRAPH_CUDA_GRAPHS", "0") == "1"
+GRAPHS_MAX = int(os.environ.get("XGRAPH_GRAPHS_MAX", 1024))
 
 
 def concat(states: list[dict]) -> SimpleNamespace:
@@ -154,6 +158,114 @@ def cached_plan(plan, slot: torch.Tensor, compute: torch.Tensor):
     return plan._replace(down_stages=stages)
 
 
+def padded(n: int) -> int:
+    """The size ``n`` items are padded to, with at least one spare: 8, 12, 16, 24, 32, 48, ..."""
+    size = 8
+    while size <= n:
+        size = size // 2 * 3 if size & (size - 1) == 0 else size // 3 * 4
+    return size
+
+
+class Graphed:
+    """NetGraph's scoring forward for ``ARCH`` (top-down passes, sequential local layers, scaled values, the
+    "players" value) on a CPU-built plan padded to bucketed sizes (``padded``), captured as one CUDA graph per
+    padded shape and replayed. Padding reads and writes only spares past the real items (the last node, global
+    token and state, each stage's last position; the players' spare value sign is 0), so the real outputs are the eager forward's, up to the kernels
+    the padded sizes select."""
+
+    def __init__(self, net: "mz_model.NetGraph"):
+        arch = net.arch
+        assert (arch["local"], set(arch["directions"]), arch["value_encoding"], arch["value_token"], arch["value_loss"],
+                arch["global_tokens"], arch["owner_context"], arch["registers"], arch["legality_weight"]) == (
+            "sequential", {"down"}, "scaled", "players", "mse", "internal", False, 0, 0.0)
+        self.net, self.graphs, self.params = net, {}, None
+        self.order = list(reversed(net.groups))  # plan.down_stages' order
+
+    def inputs(self, g: "mz_model.Graphs", plan: "mz_model.Plan") -> tuple[tuple, list[torch.Tensor]]:
+        """The padded shape (key) and the padded index arrays, in ``run``'s order. Few sizes vary, so few shapes
+        occur: the states, the nodes (also bounding the leaves and global tokens), the sequence width, and one
+        node and one token count for every stage (each type's stage present, if empty)."""
+        B, N = g.node_offsets.numel() - 1, g.node_type.numel()
+        stages = {st[0]: st[1:] for st in plan.down_stages}
+        Bp, Np, Wp = padded(B), padded(N), padded(plan.width)
+        Sp = padded(max(len(st[0]) for st in stages.values()))
+        Tp = padded(max(len(st[1]) for st in stages.values()))
+        player = (g.node_type[plan.internal] == NodeType.PLAYER).nonzero().squeeze(1)
+        dec = (g.node_type[g.edge_child] == NodeType.LEAF) & (g.node_row[g.edge_child] == self.net.arch["decision_row"])
+        own = torch.zeros(N, dtype=torch.bool)
+        own[g.edge_parent[dec]] = True
+
+        def pad(x, size, fill):
+            return torch.cat([x.long(), x.new_full((size - len(x),), fill, dtype=torch.long)])
+
+        arrays = [pad(g.node_type, Np, 0), pad(plan.leaves, Np, Np - 1), pad(g.node_row[plan.leaves], Np, 0),
+                  pad(g.node_value[plan.leaves], Np, 0)]
+        empty = torch.zeros(0, dtype=torch.long)
+        for name in self.order:
+            nodes, c, lbl, seg = stages.get(name, (empty,) * 4)
+            arrays += [pad(nodes, Sp, Np - 1), pad(c, Tp, Np - 1), pad(lbl, Tp, 0), pad(seg, Tp, Sp - 1)]
+        arrays += [pad(plan.internal, Np, Np - 1), pad(plan.gi, Np, Bp - 1), pad(plan.pos, Np, 1), pad(plan.counts, Bp, 0),
+                   pad(player, 2 * Bp, Np - 1), pad(torch.where(own[plan.internal[player]], 1, -1), 2 * Bp, 0),
+                   pad(plan.gi[player], 2 * Bp, Bp - 1)]
+        return (Bp, Np, Wp, Sp, Tp), arrays
+
+    def run(self, key: tuple, arrays: list[torch.Tensor]):
+        """NetGraph.forward's steps for ``ARCH`` on padded arrays: per-node priority and target [Np], use logits
+        [Bp, 2], value [Bp]."""
+        net, (Bp, Np, Wp, _, _) = self.net, key
+        node_type, leaves, leaf_row, leaf_value, *rest = arrays
+        value = (leaf_value.float() / mz_model.VALUE_SCALE).unsqueeze(1) * net.value_vector
+        h = net.type_embedding(node_type).index_add(0, leaves, net.embedding(leaf_row) + value)
+        staged = [(name, *rest[4 * k:4 * k + 4]) for k, name in enumerate(self.order)]
+        internal, gi, pos, counts, player, sign, player_gi = rest[4 * len(self.order):]
+        for layers in net.local_layers:
+            for name, nodes, c, lbl, seg in staged:
+                h = h.index_copy_(0, nodes, layers[name](h[nodes], h[c] + net.edge_embedding(lbl), seg))
+        x = h.new_zeros(Bp, Wp, h.shape[1])
+        x[:, 0] = net.cls
+        x[gi, pos] = h[internal]
+        x = net.global_layers(x, src_key_padding_mask=torch.arange(Wp, device=h.device) > counts.unsqueeze(1))
+        cls, z = x[:, 0], x[gi, pos]
+
+        def per_node(head):
+            return torch.full((Np,), float("-inf"), device=h.device).index_copy(0, internal, head(z).squeeze(-1).float())
+
+        score = net.value_head(z[player]).squeeze(-1).float() * sign.float()
+        value = torch.tanh(torch.zeros(Bp, device=h.device).index_add(0, player_gi, score))
+        return per_node(net.priority_head), per_node(net.target_head), net.binary_head(cls), value
+
+    def __call__(self, g: "mz_model.Graphs", plan: "mz_model.Plan"):
+        """The forward's (priority, target, use, value) on ``g``, or None past ``GRAPHS_MAX`` shapes."""
+        params = tuple(p.data_ptr() for p in self.net.parameters())
+        if params != self.params:  # a table was regrown or reloaded: the graphs read the old tensors
+            self.graphs.clear()  # (their memory pool goes with them)
+            self.params, self.pool = params, torch.cuda.graph_pool_handle()
+        key, arrays = self.inputs(g, plan)
+        host = torch.cat(arrays)
+        if key not in self.graphs:
+            if len(self.graphs) >= GRAPHS_MAX:
+                return None
+            self.graphs[key] = self.capture(key, [len(a) for a in arrays])
+        static, graph, out = self.graphs[key]
+        static.copy_(host)
+        graph.replay()
+        B, N = g.node_offsets.numel() - 1, g.node_type.numel()
+        return out[0][:N].clone(), out[1][:N].clone(), out[2][:B].clone(), out[3][:B].clone()
+
+    def capture(self, key: tuple, sizes: list[int]):
+        static = torch.zeros(sum(sizes), dtype=torch.long, device="cuda")
+        arrays = list(static.split(sizes))
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            self.run(key, arrays)  # warm-up, as capture requires
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool):
+            out = self.run(key, arrays)
+        return static, graph, out
+
+
 class MageZeroNet:
     """NetGraph with its leaf and edge-label vocabs and their state counts."""
 
@@ -161,6 +273,7 @@ class MageZeroNet:
         torch.manual_seed(seed)
         self.device = device
         self.net = mz_model.build_model(**ARCH).to(device)
+        self.graphed = Graphed(self.net) if CUDA_GRAPHS and device.startswith("cuda") else None
         self.vocab = mz_vocab.FeatureVocab(feature_hash_bins=mz_model.GLOBAL_MAX)
         self.edge_vocab = mz_vocab.FeatureVocab(feature_hash_bins=mz_model.GLOBAL_MAX)
         self.leaf_counts: dict[int, int] = {}
@@ -212,9 +325,12 @@ class MageZeroNet:
                 cache.clear()  # the lookup's new slots were not written
                 raise
             return out[:4]
-        on_cpu = not torch.is_grad_enabled() and d.N <= CPU_PLAN_MAX
-        plan = self.net.plan(g).to(self.device) if on_cpu else None
-        priority, target, use, value = self.net(g.to(self.device), plan)[:4]
+        plan = self.net.plan(g) if not torch.is_grad_enabled() and d.N <= CPU_PLAN_MAX else None
+        if plan is not None and self.graphed is not None and not self.net.training:
+            out = self.graphed(g, plan)
+            if out is not None:
+                return out
+        priority, target, use, value = self.net(g.to(self.device), plan if plan is None else plan.to(self.device))[:4]
         return priority, target, use, value
 
     def logits(self, d: SimpleNamespace, decision_types, outputs) -> tuple[torch.Tensor, list[tuple[int, int]]]:
