@@ -49,6 +49,9 @@
 # net-8's block K (ROOT/eval-eNN-nKK.json). MIRROR_URL=URL first copies the
 # sources and those checkpoints from another comparison's ROOT served at URL
 # (entities_compare_v1.py mirror; ROOT must be that comparison's path).
+# With it, EVAL_BLOCKS="N..." evaluates those entities blocks instead of every
+# mark, and XGRAPH_TEMPERATURE=T samples the entities net at temperature T
+# (gpu_server.py --temperature; ROOT/eval-eNN-nKK-tT.json).
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -232,11 +235,16 @@ workflow() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --release --locked -p mtg-kernel \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
+    if [ -z "${EVAL_AGAINST:-}" ] && [ -n "${EVAL_BLOCKS:-}${XGRAPH_TEMPERATURE:-}${MIRROR_URL:-}" ]; then
+        echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE and MIRROR_URL need EVAL_AGAINST" >&2
+        return 2
+    fi
+    local marks
+    marks=${EVAL_BLOCKS:-$(seq "${EVAL_EVERY:-$blocks}" "${EVAL_EVERY:-$blocks}" "$blocks")}
     if [ -n "${MIRROR_URL:-}" ]; then
-        # shellcheck disable=SC2046 # the marks are words
+        # shellcheck disable=SC2086 # the marks are words
         python3 python/tools/entities_compare_v1.py mirror --url "$MIRROR_URL" --root "$ROOT" \
-            --blocks $(seq "${EVAL_EVERY:-$blocks}" "${EVAL_EVERY:-$blocks}" "$blocks") \
-            --opponent-blocks "${EVAL_AGAINST:?MIRROR_URL needs EVAL_AGAINST}"
+            --blocks $marks --opponent-blocks "$EVAL_AGAINST"
     fi
     if [ "$xgraph" = 0 ] && [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
@@ -312,7 +320,8 @@ workflow() {
             for replica in xgraph $(seq -f xgraph-%g 1 $(( ${XGRAPH_REPLICAS:-1} - 1 ))); do
                 rm -f "$ROOT/$replica.sock"
                 python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/$replica.sock" --device cuda \
-                    --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" > "$ROOT/$replica-server.log" 2>&1 &
+                    --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" --temperature "${XGRAPH_TEMPERATURE:-1}" \
+                    > "$ROOT/$replica-server.log" 2>&1 &
                 servers="$servers $!"
                 names+=("$replica")
                 scoring+=("$ROOT/$replica.sock")
@@ -351,12 +360,12 @@ workflow() {
         echo "BLOCKS ($blocks) must be a multiple of EVAL_EVERY ($every)" >&2
         return 2
     fi
-    for (( mark = every; mark <= blocks; mark += every )); do
+    for mark in $marks; do
         local out against=()
         out=$ROOT/eval-block-$(printf %02d "$mark").json
         if [ -n "${EVAL_AGAINST:-}" ]; then
-            out=$ROOT/$(printf eval-e%02d-n%02d "$mark" "$EVAL_AGAINST").json
-            against=(--opponent-blocks "$EVAL_AGAINST")
+            out=$ROOT/$(printf eval-e%02d-n%02d "$mark" "$EVAL_AGAINST")${XGRAPH_TEMPERATURE:+-t$XGRAPH_TEMPERATURE}.json
+            against=(--opponent-blocks "$EVAL_AGAINST" ${XGRAPH_TEMPERATURE:+--tag "t$XGRAPH_TEMPERATURE"})
         else
             run_arms python3 python/tools/entities_compare_v1.py run \
                 --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \

@@ -27,7 +27,7 @@ for i, episode in enumerate(config["episodes"]):
     path = out / f"episode-{i:04d}.json"
     path.write_text(json.dumps({"episode": {"id": episode["id"], "learner_seat": 0, "opponent": config["opponent"]},
                                 "terminal": {"terminal_reward": [1 - 2 * (i % 2), 2 * (i % 2) - 1]},
-                                "steps": [0] * 1000}))
+                                "decisions": [{"actor": 0, "logits": [0, 0]}, {"actor": 1, "logits": [0]}] * 500}))
     pins.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
 (out / "collection.json").write_text(json.dumps({"complete": True, "source": config["source"], "trajectories": pins}))
 '''
@@ -59,13 +59,15 @@ class SeatTrajectoriesTests(unittest.TestCase):
         games = self.seat()
         out = self.root / "seat-0"
         self.assertEqual(sorted(g["episode"]["id"] for g in games), IDS)
-        self.assertEqual(set(games[0]), {"episode", "terminal"})
+        self.assertEqual(set(games[0]), {"episode", "terminal", "entropy"})
+        # The learner's two-way ties are uniform; the opponent never had a choice.
+        self.assertEqual(games[0]["entropy"], {"learner": [500.0, 500], "opponent": [0.0, 0]})
         self.assertFalse(list(out.glob("episode-*.json")))
         self.assertFalse((out / "collection.json").exists())
         self.assertTrue((out / "collection.retired.json").exists())
         scored = json.loads((out / "scored.json").read_text())
         self.assertEqual(scored["sha256"], compare.games_sha256(scored["games"]))
-        self.assertIn("steps", json.loads((self.root.parent / "parity-game.json").read_text()))
+        self.assertIn("decisions", json.loads((self.root.parent / "parity-game.json").read_text()))
 
     def test_a_resumed_evaluation_reproduces_the_scores(self):
         first = self.seat()
@@ -102,7 +104,7 @@ class SeatTrajectoriesTests(unittest.TestCase):
         out = self.root / "seat-0"
         compare.subprocess.run([str(self.binary), self.write_config(out)], check=True)
         game = out / "episode-0000.json"
-        game.write_text(json.dumps({k: v for k, v in json.loads(game.read_text()).items() if k != "steps"}))
+        game.write_text(json.dumps({k: v for k, v in json.loads(game.read_text()).items() if k != "decisions"}))
         self.seat()
         aside = self.root / "seat-0.unverified-0"
         self.assertEqual(len(list(aside.glob("episode-*.json"))), len(IDS))

@@ -42,7 +42,11 @@ CLI:
       entities arm's block K, in ROOT/eval-eN-eK), collected by
       ``expanded_deck_training_v1`` (PATH). Writes the entities win rate
       overall and per deck with 95% intervals to --out, atomically, only for
-      the complete panel; a draw counts half.
+      the complete panel; a draw counts half, with each net's mean
+      normalized policy entropy over its decisions with a choice
+      (``policy_entropy``: 0 always one action, 1 uniform). --tag TAG
+      suffixes the evaluation's directory, for a pairing played otherwise
+      than its checkpoints say (e.g. at another temperature).
   mirror --url URL --root DIR --blocks N... --opponent-blocks K...
       Copies from URL, serving another comparison's ROOT, what evaluating
       the entities blocks N against net-8's blocks K reads: the sources and
@@ -56,6 +60,7 @@ import hashlib
 import json
 import math
 import os
+import struct
 import re
 import shutil
 import subprocess
@@ -266,7 +271,7 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
         trajectory = json.loads(data)
         if hashlib.sha256(data).hexdigest() != pin["sha256"] or trajectory["episode"].get("opponent") != opponent:
             raise SystemExit(f"seat {seat}: {pin['path']} does not match its receipt or this opponent")
-        games.append({k: trajectory[k] for k in SCORED_KEYS})
+        games.append({**{k: trajectory[k] for k in SCORED_KEYS}, "entropy": entropy_sums(trajectory)})
         del data, trajectory
     ids = sorted(game["episode"]["id"] for game in games)
     if receipt.get("complete") is not True or ids != expected or receipt.get("source") != learner:
@@ -295,6 +300,25 @@ def retire(out: Path) -> None:
 
 
 SCORED_KEYS = ("episode", "terminal")
+
+
+def entropy_sums(trajectory: dict) -> dict:
+    """Per side (learner or opponent), the sum and count of normalized policy
+    entropies over its decisions with a choice; logits are binary32 bits."""
+    sums = {"learner": [0.0, 0], "opponent": [0.0, 0]}
+    for decision in trajectory["decisions"]:
+        n = len(decision["logits"])
+        if n < 2:
+            continue
+        z = struct.unpack(f"{n}f", struct.pack(f"{n}I", *decision["logits"]))
+        top = max(z)
+        w = [math.exp(v - top) for v in z]
+        total = sum(w)
+        h = -sum(x / total * math.log(x / total) for x in w if x > 0)
+        side = sums["learner" if decision["actor"] == trajectory["episode"]["learner_seat"] else "opponent"]
+        side[0] += h / math.log(n)
+        side[1] += 1
+    return sums
 
 
 def sha256_file(path: Path) -> str:
@@ -352,10 +376,10 @@ def evaluate(args: argparse.Namespace) -> None:
     tag = "n" if args.opponent_arm == "net8" else "e"
     milestone = against == args.blocks and args.opponent_arm == "net8"
     name = f"eval-block-{args.blocks:02d}" if milestone else f"eval-e{args.blocks:02d}-{tag}{against:02d}"
-    root = args.root.resolve() / name
+    root = args.root.resolve() / (f"{name}-{args.tag}" if args.tag else name)
     root.mkdir(parents=True, exist_ok=True)
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
-    scores, by_deck = [], {}
+    scores, by_deck, entropy = [], {}, {"learner": [0.0, 0], "opponent": [0.0, 0]}
     for seat in (0, 1):  # a collection holds at most 1,024 episodes
         for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary,
                                             combat_decisions(args.learner)):
@@ -363,6 +387,9 @@ def evaluate(args: argparse.Namespace) -> None:
             reward = terminal["terminal_reward"][episode["learner_seat"]]
             score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5
             scores.append(score)
+            for side, (total, count) in trajectory.get("entropy", {}).items():
+                entropy[side][0] += total
+                entropy[side][1] += count
             deck = ndb.DECK_NAMES[int(episode["id"].split("-o")[1].split("-")[0])]
             by_deck.setdefault(deck, []).append(score)
     expected = len(ndb.panel_cases())
@@ -370,6 +397,9 @@ def evaluate(args: argparse.Namespace) -> None:
         raise SystemExit(f"the panel has {len(scores)} games, not {expected}")
     report = {f"entities_vs_{args.opponent_arm}": win_rate(scores),
               "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
+    if all(count for _, count in entropy.values()):
+        report["policy_entropy"] = {arm: round(entropy[side][0] / entropy[side][1], 4)
+                                    for arm, side in (("entities", "learner"), (args.opponent_arm, "opponent"))}
     partial = args.out.with_name(args.out.name + ".partial")
     partial.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     os.replace(partial, args.out)
@@ -439,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--opponent-arm", choices=("net8", "entities"), default="net8",
                              help="the opponent's arm (entities: an earlier entities checkpoint)")
     eval_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
+    eval_parser.add_argument("--tag", help="a suffix of the evaluation's directory")
     mirror_parser = sub.add_parser("mirror")
     mirror_parser.add_argument("--url", required=True)
     mirror_parser.add_argument("--root", type=Path, required=True)

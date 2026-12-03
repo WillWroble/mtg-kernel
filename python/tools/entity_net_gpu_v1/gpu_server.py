@@ -3,7 +3,7 @@ batched scoring for every collection thread, and the update's GAE loss and
 Adam step.
 
     MAGEZERO_SRC=.../src/magezero python gpu_server.py --socket PATH [--device cuda]
-        [--max-batch 256] [--stats SECONDS] [--logit-cap CAP]
+        [--max-batch 256] [--stats SECONDS] [--logit-cap CAP] [--temperature T]
 
 Framing as ``entities_gpu_v1/server.py`` (a little-endian u32 header length,
 a JSON header, then the header's arrays). The kernel's checkpoint is a
@@ -28,7 +28,9 @@ entry per state + 1) and ``decision_types`` (int32 per state).
 
 ``--logit-cap CAP`` bounds every policy logit, scored and trained, smoothly at
 CAP (``CAP * tanh(logit / CAP)``, as ``entities_net_v1``'s ``logit_cap``);
-0, the default, leaves MageZero's logits as they are.
+0, the default, leaves MageZero's logits as they are. ``--temperature T``
+divides the scored logits (after the cap) by T, so games sample at
+temperature T (training is unchanged; for evaluations only).
 """
 from __future__ import annotations
 
@@ -57,6 +59,7 @@ MAGIC = b"MTGMZ1\0\0"
 TRAIN_NODES = int(os.environ.get("XGRAPH_TRAIN_NODES", 60_000))
 TRAIN_PAIRS = int(os.environ.get("XGRAPH_TRAIN_PAIRS", 1_000_000))
 LOGIT_CAP = 0.0  # --logit-cap
+TEMPERATURE = 1.0  # --temperature
 # XGRAPH_NODE_CACHE=SLOTS: scoring reads local-pass outputs of nodes seen before from a node cache per held
 # state (entity_net.down_keys); 0, the default, computes every node.
 NODE_CACHE = int(os.environ.get("XGRAPH_NODE_CACHE", 0))
@@ -192,7 +195,7 @@ def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dic
             held.net.net.eval()
             t0 = time.perf_counter()
             l, _, v = outputs(held.net, part, held.node_cache())
-            l, v = l.float().cpu(), v.float().cpu()
+            l, v = (l / TEMPERATURE).float().cpu(), v.float().cpu()
         STATS.add("forward", time.perf_counter() - t0)
         logits += l.tolist()
         values += v.tolist()
@@ -291,7 +294,7 @@ def serve(path: str, device: str, max_batch: int, stats: float | None = None) ->
 
     Path(path).unlink(missing_ok=True)
     with Server(path, Handler) as server:
-        print(f"magezero server on {path} ({device}, MageZero {mz.MAGEZERO_COMMIT}, logit cap {LOGIT_CAP})", flush=True)
+        print(f"magezero server on {path} ({device}, MageZero {mz.MAGEZERO_COMMIT}, logit cap {LOGIT_CAP}, temperature {TEMPERATURE})", flush=True)
         server.serve_forever()
 
 
@@ -302,9 +305,12 @@ def main() -> None:
     parser.add_argument("--max-batch", type=int, default=256)
     parser.add_argument("--stats", type=float)
     parser.add_argument("--logit-cap", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=1.0)
     args = parser.parse_args()
-    global LOGIT_CAP
-    LOGIT_CAP = args.logit_cap
+    global LOGIT_CAP, TEMPERATURE
+    LOGIT_CAP, TEMPERATURE = args.logit_cap, args.temperature
+    if not TEMPERATURE > 0:
+        raise SystemExit(f"the temperature must be positive, not {TEMPERATURE}")
     serve(args.socket, args.device, args.max_batch, args.stats)
 
 
