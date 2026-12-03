@@ -125,6 +125,32 @@ def main() -> int:
             (a, _, va), (b, _, vb) = server.outputs(held.net, batch), server.outputs(held.net, batch, cache)
             assert torch.allclose(a, b, rtol=1e-4, atol=1e-5) and torch.allclose(va, vb, rtol=1e-4, atol=1e-5)
     print("the node cache scores as the full forward")
+
+    # PPO: the behavior log-probabilities are the scored ones (the first
+    # minibatch's ratio is one); one pass of 1-decision minibatches over 2
+    # decisions (the first of two rows) takes 2 Adam steps and still favours
+    # the rewarded choices.
+    server.PPO_CLIP, server.MINIBATCH = 0.2, 1
+    try:
+        model = server.Model(args.device)
+        model.load(fresh, (tmp / "c0").read_bytes())
+        ppo_rows = [{**rows[0]}, {**rows[1], "first": 0.0}, {**rows[2]}]
+        spans = server.chunks(states)
+        behavior = server.behavior_log_probs(model.get(fresh), states, ppo_rows, spans,
+                                             [mz.prepare(states[lo:hi]) for lo, hi in spans])
+        scored = torch.tensor(first["logits"])
+        joint = [torch.log_softmax(scored[0:2], 0)[1] + torch.log_softmax(scored[2:5], 0)[0],
+                 torch.log_softmax(scored[5:7], 0)[1]]
+        assert torch.allclose(behavior.cpu(), torch.stack(joint), atol=1e-5)
+        reply = server.train(model, {"state": fresh, "out": str(tmp / "p1"), "lr": 1e-2, "value_coefficient": 0.5,
+                                     "batch": len(joint), "rows": ppo_rows}, packed(states))
+        assert model.get(reply["state"]).step == 2 and np.isfinite(reply["loss"])
+        ppo = server.score_batch(model, {"state": reply["state"]}, packed(states), 256)
+        for lo, hi, k in ((0, 2, 1), (5, 7, 1)):
+            assert probability(ppo["logits"], lo, hi, k) > probability(first["logits"], lo, hi, k)
+    finally:
+        server.PPO_CLIP, server.MINIBATCH = 0.0, 64
+    print("PPO: behavior scored as played, 2 minibatch steps, the rewarded choices gained probability")
     return 0
 
 

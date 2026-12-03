@@ -2,7 +2,7 @@
 (``entities_gpu_v1/server.py`` for the entities net and net-8,
 ``entity_net_gpu_v1/gpu_server.py`` for the entity net): message framing
 (a little-endian u32 header length, a JSON header, then the header's
-arrays), the servers' timing windows, and the GAE loss terms.
+arrays), the servers' timing windows, and the GAE and PPO loss terms.
 """
 from __future__ import annotations
 
@@ -97,11 +97,9 @@ def send_json(conn: socket.socket, value: dict) -> None:
     conn.sendall(struct.pack("<I", len(body)) + body)
 
 
-def gae_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: list[dict],
-              batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The GAE loss terms (see ``gae_loss``) of one forward's outputs: each
-    row's logits ``logits[lo:hi]`` and ``values[k]``. Also returns each row's
-    (selected logit, its log-probability, value), detached."""
+def selected_terms(logits: torch.Tensor, ranges: list, groups: list[dict]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's selected logit and its log-probability over the row's
+    candidates ``logits[lo:hi]``."""
     # One segment log-softmax over every row's candidates (a loop per row
     # costs a kernel launch per row).
     device = logits.device
@@ -110,11 +108,42 @@ def gae_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: 
     m = logits.new_full((len(ranges),), float("-inf")).scatter_reduce(0, seg, logits, "amax")
     lse = m + logits.new_zeros(len(ranges)).index_add(0, seg, (logits - m[seg]).exp()).log()
     chosen = torch.tensor([lo + g["selected"] for (lo, _), g in zip(ranges, groups)], device=device)
-    log_probability = logits[chosen] - lse
-    advantage = torch.tensor([g["advantage"] for g in groups], device=device, dtype=logits.dtype)
+    return logits[chosen], logits[chosen] - lse
+
+
+def value_term(values: torch.Tensor, groups: list[dict]) -> torch.Tensor:
+    """The summed squared error of each decision's first row's value against its target."""
+    first = torch.tensor([g["first"] for g in groups], device=values.device)
+    target = torch.tensor([g["value_target"] for g in groups], device=values.device, dtype=values.dtype)
+    return ((values - target) ** 2 * first).sum()
+
+
+def gae_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: list[dict],
+              batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The GAE loss terms (see ``gae_loss``) of one forward's outputs: each
+    row's logits ``logits[lo:hi]`` and ``values[k]``. Also returns each row's
+    (selected logit, its log-probability, value), detached."""
+    logit, log_probability = selected_terms(logits, ranges, groups)
+    advantage = torch.tensor([g["advantage"] for g in groups], device=logits.device, dtype=logits.dtype)
     policy = -(advantage * log_probability).sum()
-    first = torch.tensor([g["first"] for g in groups], device=device)
-    target = torch.tensor([g["value_target"] for g in groups], device=device, dtype=values.dtype)
-    value = ((values - target) ** 2 * first).sum()
-    selected = torch.stack([logits[chosen], log_probability, values], 1).detach()
-    return policy / batch, value / batch, selected
+    selected = torch.stack([logit, log_probability, values], 1).detach()
+    return policy / batch, value_term(values, groups) / batch, selected
+
+
+def ppo_terms(logits: torch.Tensor, values: torch.Tensor, ranges: list, groups: list[dict],
+              behavior: torch.Tensor, clip: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The clipped-surrogate PPO sibling of ``gae_terms`` (the Burn trainer's
+    ``dense_group_loss_ppo_v1``) over whole decisions: a decision is its rows
+    from one ``first`` to the next, ``behavior`` its joint log-probability
+    when played and ``r = exp(joint - behavior)``; the policy term is
+    ``-min(r A, clamp(r, 1 - clip, 1 + clip) A)`` and the value term as
+    ``gae_terms``'s, both averaged over the decisions. Also returns ``r``, detached."""
+    _, log_probability = selected_terms(logits, ranges, groups)
+    first = torch.tensor([g["first"] for g in groups], device=logits.device)
+    decision = torch.cumsum(first, 0).long() - 1
+    joint = log_probability.new_zeros(len(behavior)).index_add(0, decision, log_probability)
+    advantage = torch.tensor([g["advantage"] for g in groups if g["first"]], device=logits.device,
+                             dtype=logits.dtype)
+    ratio = (joint - behavior).exp()
+    policy = -torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage).sum()
+    return policy / len(behavior), value_term(values, groups) / len(behavior), ratio.detach()
