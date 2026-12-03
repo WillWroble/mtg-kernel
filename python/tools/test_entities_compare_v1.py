@@ -62,7 +62,8 @@ class SeatTrajectoriesTests(unittest.TestCase):
         self.assertEqual(sorted(g["episode"]["id"] for g in games), IDS)
         self.assertEqual(set(games[0]), {"episode", "terminal", "entropy"})
         # The learner's two-way ties are uniform; the opponent never had a choice.
-        self.assertEqual(games[0]["entropy"], {"learner": [500.0, 500], "opponent": [0.0, 0]})
+        k = len(compare.ENTROPY_TEMPERATURES)
+        self.assertEqual(games[0]["entropy"], {"learner": [[500.0] * k, 500], "opponent": [[0.0] * k, 0]})
         self.assertFalse(list(out.glob("episode-*.json")))
         self.assertFalse((out / "collection.json").exists())
         self.assertTrue((out / "collection.retired.json").exists())
@@ -197,7 +198,14 @@ class EntropyTests(unittest.TestCase):
         bits = lambda *v: list(struct.unpack(f"{len(v)}I", struct.pack(f"{len(v)}f", *v)))
         trajectory = {"episode": {"learner_seat": 0},
                       "decisions": [{"actor": 0, "logits": bits(1000, -1000, 0)}, {"actor": 1, "logits": bits(0, 0)}]}
-        self.assertEqual(compare.entropy_sums(trajectory), {"learner": [0.0, 1], "opponent": [1.0, 1]})
+        k = len(compare.ENTROPY_TEMPERATURES)
+        self.assertEqual(compare.entropy_sums(trajectory), {"learner": [[0.0] * k, 1], "opponent": [[1.0] * k, 1]})
+
+    def test_a_lower_temperature_sharpens_the_policy(self):
+        z = (2.0, 1.0, 0.0)
+        entropies = [compare.normalized_entropy(z, t) for t in compare.ENTROPY_TEMPERATURES]
+        self.assertEqual(entropies, sorted(entropies))
+        self.assertLess(entropies[0], 1e-6)
 
 
 if __name__ == "__main__":

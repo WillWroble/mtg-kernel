@@ -44,7 +44,9 @@ CLI:
       overall and per deck with 95% intervals to --out, atomically, only for
       the complete panel; a draw counts half, with each net's mean
       normalized policy entropy over its decisions with a choice
-      (``policy_entropy``: 0 always one action, 1 uniform). --tag TAG
+      (``policy_entropy``: 0 always one action, 1 uniform; ``policy_entropy_at``:
+      the same with both nets' logits divided by each of
+      ENTROPY_TEMPERATURES, from the same decisions). --tag TAG
       suffixes the evaluation's directory, for a pairing played otherwise
       than its checkpoints say (e.g. at another temperature).
   mirror --url URL --root DIR --blocks N... --opponent-blocks K...
@@ -303,22 +305,32 @@ def retire(out: Path) -> None:
 SCORED_KEYS = ("episode", "terminal")
 
 
+# Temperatures, relative to the one played, at which each decision's entropy
+# is also recorded: the entropy-matching temperature is read off one panel.
+ENTROPY_TEMPERATURES = (0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0)
+
+
+def normalized_entropy(z: tuple, t: float) -> float:
+    """The normalized entropy of softmax(z / t), in log-sum-exp form so that
+    no probability is formed and none underflows."""
+    top = max(z)
+    w = [math.exp((v - top) / t) for v in z]
+    total = sum(w)
+    return (math.log(total) - sum(x * (v - top) / t for x, v in zip(w, z)) / total) / math.log(len(z))
+
+
 def entropy_sums(trajectory: dict) -> dict:
-    """Per side (learner or opponent), the sum and count of normalized policy
-    entropies over its decisions with a choice; logits are binary32 bits."""
-    sums = {"learner": [0.0, 0], "opponent": [0.0, 0]}
+    """Per side (learner or opponent): the sums of its normalized policy
+    entropies at each of ENTROPY_TEMPERATURES and the count of its decisions
+    with a choice; logits are binary32 bits."""
+    sums = {side: [[0.0] * len(ENTROPY_TEMPERATURES), 0] for side in ("learner", "opponent")}
     for decision in trajectory["decisions"]:
         n = len(decision["logits"])
         if n < 2:
             continue
         z = struct.unpack(f"{n}f", struct.pack(f"{n}I", *decision["logits"]))
-        top = max(z)
-        w = [math.exp(v - top) for v in z]
-        total = sum(w)
-        # log-sum-exp form: no probability is formed, so none underflows.
-        h = math.log(total) - sum(x * (v - top) for x, v in zip(w, z)) / total
         side = sums["learner" if decision["actor"] == trajectory["episode"]["learner_seat"] else "opponent"]
-        side[0] += h / math.log(n)
+        side[0] = [total + normalized_entropy(z, t) for total, t in zip(side[0], ENTROPY_TEMPERATURES)]
         side[1] += 1
     return sums
 
@@ -381,7 +393,8 @@ def evaluate(args: argparse.Namespace) -> None:
     root = args.root.resolve() / (f"{name}-{args.tag}" if args.tag else name)
     root.mkdir(parents=True, exist_ok=True)
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
-    scores, by_deck, entropy = [], {}, {"learner": [0.0, 0], "opponent": [0.0, 0]}
+    scores, by_deck = [], {}
+    entropy = {side: [[0.0] * len(ENTROPY_TEMPERATURES), 0] for side in ("learner", "opponent")}
     for seat in (0, 1):  # a collection holds at most 1,024 episodes
         for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary,
                                             combat_decisions(args.learner)):
@@ -389,8 +402,8 @@ def evaluate(args: argparse.Namespace) -> None:
             reward = terminal["terminal_reward"][episode["learner_seat"]]
             score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5
             scores.append(score)
-            for side, (total, count) in trajectory.get("entropy", {}).items():
-                entropy[side][0] += total
+            for side, (totals, count) in trajectory["entropy"].items():
+                entropy[side][0] = [a + b for a, b in zip(entropy[side][0], totals)]
                 entropy[side][1] += count
             deck = ndb.DECK_NAMES[int(episode["id"].split("-o")[1].split("-")[0])]
             by_deck.setdefault(deck, []).append(score)
@@ -400,8 +413,11 @@ def evaluate(args: argparse.Namespace) -> None:
     report = {f"entities_vs_{args.opponent_arm}": win_rate(scores),
               "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
     if all(count for _, count in entropy.values()):
-        report["policy_entropy"] = {arm: round(entropy[side][0] / entropy[side][1], 4)
-                                    for arm, side in (("entities", "learner"), (args.opponent_arm, "opponent"))}
+        sides = (("entities", "learner"), (args.opponent_arm, "opponent"))
+        at = {str(t): {arm: round(entropy[side][0][i] / entropy[side][1], 4) for arm, side in sides}
+              for i, t in enumerate(ENTROPY_TEMPERATURES)}
+        report["policy_entropy"] = at["1.0"]
+        report["policy_entropy_at"] = at
     partial = args.out.with_name(args.out.name + ".partial")
     partial.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     os.replace(partial, args.out)
