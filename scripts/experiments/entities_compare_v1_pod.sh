@@ -22,6 +22,10 @@ REPO=/workspace/mtg-kernel
 COMPARE_DIR=${COMPARE_DIR:-/workspace/compare}
 exec >> "$COMPARE_DIR.log" 2>&1
 echo "== $(date -u) start: commit $COMMIT, ${ARMS:-net8 entities}, $BLOCKS blocks, $MAX_HOURS h"
+# A whole-block update holds every one of its 1,620 games' files: the soft
+# open-file limit up to the hard one.
+ulimit -n "$(ulimit -Hn)"
+echo "== open files: soft $(ulimit -Sn), hard $(ulimit -Hn)"
 
 # A minimal stop until the full helper (bounded retries, API fallback) is
 # fetched, so a failed fetch still stops the pod.
