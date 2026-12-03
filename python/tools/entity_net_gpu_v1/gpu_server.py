@@ -21,7 +21,7 @@ Adam's state and the step), its hex SHA-256 naming the state. Requests:
          states take past MageZero's threshold, takes one Adam step on the
          GAE loss (each term divided by ``batch``), writes the next container
          to ``out`` and returns {state, policy_term, value_term, loss, leaf_rows,
-         edge_rows}.
+         edge_rows, adam_step} (the container's Adam steps so far).
 Packed states: ``ids``, ``values`` (per node), ``edge_child``, ``edge_parent``,
 ``edge_label`` (per edge, local), ``candidates`` (local nodes), int32 each,
 with ``node_offsets``, ``edge_offsets``, ``candidate_offsets`` (int64, one
@@ -262,7 +262,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     model.put(sha, held)
     return {"state": sha, "policy_term": policy_term, "value_term": value_term,
             "loss": policy_term + coefficient * value_term,
-            "leaf_rows": len(held.net.vocab), "edge_rows": len(held.net.edge_vocab)}
+            "leaf_rows": len(held.net.vocab), "edge_rows": len(held.net.edge_vocab), "adam_step": held.step}
 
 
 def behavior_log_probs(held: Held, states: list[dict], rows: list[dict], spans: list, parts: list) -> torch.Tensor:

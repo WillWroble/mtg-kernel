@@ -495,6 +495,9 @@ pub(super) fn execute_x_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     )?;
     let term = |name: &str| reply[name].as_f64().map(|v| v as f32).ok_or(format!("x-graph server: no {name}"));
     let (policy_term, value_term) = (term("policy_term")?, term("value_term")?);
+    // One step per request, or one per minibatch under PPO: the container's own count.
+    let next_step = reply["adam_step"].as_u64().filter(|step| *step > adam_step)
+        .ok_or("x-graph server: no adam_step past the source's")?;
     let learner_update_seconds = learner_started.elapsed().as_secs_f64();
 
     // Publish the container and record, then read both back.
@@ -513,7 +516,7 @@ pub(super) fn execute_x_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         card_db_hash: format!("{KERNEL_CARDDB_HASH:016x}"),
         state: container.clone(),
         state_sha256: after.clone(),
-        adam_step: adam_step + 1,
+        adam_step: next_step,
         trajectories: trajectories.clone(),
         loss_identity: GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1.into(),
         gamma_bits: gamma.to_bits(),
@@ -534,7 +537,7 @@ pub(super) fn execute_x_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     let mut result = json!({"schema":"mtg-kernel-expanded-deck-update/v1", "complete":true,
         "source":source, "trajectories":trajectories, "checkpoint":checkpoint_pin,
         "before_state_sha256":before, "after_state_sha256":after,
-        "adam_step":adam_step + 1, "physical_decisions":count,
+        "adam_step":next_step, "physical_decisions":count,
         "policy_substeps":substeps, "loss":loss,
         "policy_sum":policy_term * count as f32, "value_sum":value_term * count as f32,
         "checkpoint_readback":true, "numerical_backend":X_BACKEND_V1,

@@ -144,7 +144,7 @@ def main() -> int:
         assert torch.allclose(behavior.cpu(), torch.stack(joint), atol=1e-5)
         reply = server.train(model, {"state": fresh, "out": str(tmp / "p1"), "lr": 1e-2, "value_coefficient": 0.5,
                                      "batch": len(joint), "rows": ppo_rows}, packed(states))
-        assert model.get(reply["state"]).step == 2 and np.isfinite(reply["loss"])
+        assert model.get(reply["state"]).step == reply["adam_step"] == 2 and np.isfinite(reply["loss"])
         ppo = server.score_batch(model, {"state": reply["state"]}, packed(states), 256)
         for lo, hi, k in ((0, 2, 1), (5, 7, 1)):
             assert probability(ppo["logits"], lo, hi, k) > probability(first["logits"], lo, hi, k)

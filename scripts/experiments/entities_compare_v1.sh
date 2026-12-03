@@ -385,12 +385,13 @@ workflow() {
             servers="$servers $!"
         done
         if [ "$xgraph" = 1 ]; then
-            local replica scoring=()
+            local replica scoring=() ppo=()
+            [ "${A48_BASELINE:-0}" = 1 ] && ppo=(--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}")
             for replica in xgraph $(seq -f xgraph-%g 1 $(( ${XGRAPH_REPLICAS:-1} - 1 ))); do
                 rm -f "$ROOT/$replica.sock"
                 python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/$replica.sock" --device cuda \
                     --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" --temperature "${XGRAPH_TEMPERATURE:-1}" \
-                    ${A48_BASELINE:+--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}"} \
+                    "${ppo[@]}" \
                     > "$ROOT/$replica-server.log" 2>&1 &
                 servers="$servers $!"
                 names+=("$replica")
