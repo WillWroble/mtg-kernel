@@ -1,8 +1,11 @@
 """seat_trajectories: verify a panel before publishing its scores and retiring its full games."""
+import functools
 import hashlib
+import http.server
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -146,6 +149,39 @@ class XGraphModeTests(unittest.TestCase):
         self.assertEqual(compare.source_key("entities", "xgraph"), "xgraph")
         self.assertEqual(compare.source_key("net8", "xgraph"), "net8")
         self.assertEqual(compare.source_key("entities", "entities"), "entities")
+
+
+class MirrorTests(unittest.TestCase):
+    """A served comparison ROOT's sources and final checkpoints, copied to the same path."""
+
+    def test_copies_the_sources_and_each_final_checkpoint_only(self):
+        served, root = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()) / "compare"
+        (served / "sources" / "net8").mkdir(parents=True)
+        (served / "sources.json").write_text("{}")
+        (served / "sources" / "net8" / "parameters.f32le").write_bytes(b"\0" * 8)
+        for arm, block in (("entities", 20), ("entities", 40), ("net8", 20), ("net8", 40)):
+            update = served / arm / f"block-{block}" / "iterations" / "000010" / "update"
+            update.mkdir(parents=True)
+            (update / "checkpoint.json").write_text(arm)
+            (update / "update.json").write_text("{}")
+            pin = {"update": {"path": str(root / update.relative_to(served) / "update.json")}}
+            (update.parent / "complete.json").write_text(json.dumps(pin))
+            completion = {"iterations": [{"path": str(root / update.parent.relative_to(served) / "complete.json")}]}
+            (update.parent.parent.parent / "completion.json").write_text(json.dumps(completion))
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=served)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        handler.log_message = lambda *args: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        compare.main(["mirror", "--url", f"http://127.0.0.1:{server.server_port}", "--root", str(root),
+                      "--blocks", "20", "40", "--opponent-blocks", "20"])
+        copied = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+        expected = ["sources.json", "sources/net8/parameters.f32le"] + [
+            f"{arm}/block-{block}/{name}" for arm, block in (("entities", 20), ("entities", 40), ("net8", 20))
+            for name in ("completion.json", "iterations/000010/complete.json",
+                         "iterations/000010/update/checkpoint.json", "iterations/000010/update/update.json")]
+        self.assertEqual(copied, sorted(expected))
+        self.assertEqual((root / "net8/block-20/iterations/000010/update/checkpoint.json").read_text(), "net8")
 
 
 if __name__ == "__main__":

@@ -44,6 +44,12 @@
 # that server on the GPU (sockets xgraph.sock, xgraph-1.sock, ...): collection
 # threads score on all K (MTG_XGRAPH_SCORE_SERVERS), training on the first.
 #
+# EVAL_AGAINST=K makes the pod an evaluator only: it trains nothing and, at
+# every EVAL_EVERY mark up to BLOCKS, plays the entities checkpoint against
+# net-8's block K (ROOT/eval-eNN-nKK.json). MIRROR_URL=URL first copies the
+# sources and those checkpoints from another comparison's ROOT served at URL
+# (entities_compare_v1.py mirror; ROOT must be that comparison's path).
+#
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
 # block N+1.
@@ -226,6 +232,12 @@ workflow() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --release --locked -p mtg-kernel \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
+    if [ -n "${MIRROR_URL:-}" ]; then
+        # shellcheck disable=SC2046 # the marks are words
+        python3 python/tools/entities_compare_v1.py mirror --url "$MIRROR_URL" --root "$ROOT" \
+            --blocks $(seq "${EVAL_EVERY:-$blocks}" "${EVAL_EVERY:-$blocks}" "$blocks") \
+            --opponent-blocks "${EVAL_AGAINST:?MIRROR_URL needs EVAL_AGAINST}"
+    fi
     if [ "$xgraph" = 0 ] && [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
         mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
@@ -340,16 +352,22 @@ workflow() {
         return 2
     fi
     for (( mark = every; mark <= blocks; mark += every )); do
-        run_arms python3 python/tools/entities_compare_v1.py run \
-            --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
-            --binary target/release/native_expanded_training_run_v1 "${learner[@]}"
+        local out against=()
+        out=$ROOT/eval-block-$(printf %02d "$mark").json
+        if [ -n "${EVAL_AGAINST:-}" ]; then
+            out=$ROOT/$(printf eval-e%02d-n%02d "$mark" "$EVAL_AGAINST").json
+            against=(--opponent-blocks "$EVAL_AGAINST")
+        else
+            run_arms python3 python/tools/entities_compare_v1.py run \
+                --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
+                --binary target/release/native_expanded_training_run_v1 "${learner[@]}"
+        fi
         [ "$ARMS" = "net8 entities" ] || continue
         # Every time: the evaluator reuses seat collections of this exact
         # checkpoint pair and collects again for any other.
         python3 python/tools/entities_compare_v1.py eval \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
-            --binary target/release/expanded_deck_training_v1 --out "$ROOT/eval-block-$(printf %02d "$mark").json" \
-            "${learner[@]}"
+            --binary target/release/expanded_deck_training_v1 --out "$out" "${against[@]}" "${learner[@]}"
     done
 }
 

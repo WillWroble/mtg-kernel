@@ -43,6 +43,11 @@ CLI:
       ``expanded_deck_training_v1`` (PATH). Writes the entities win rate
       overall and per deck with 95% intervals to --out, atomically, only for
       the complete panel; a draw counts half.
+  mirror --url URL --root DIR --blocks N... --opponent-blocks K...
+      Copies from URL, serving another comparison's ROOT, what evaluating
+      the entities blocks N against net-8's blocks K reads: the sources and
+      those blocks' final checkpoints, at the same paths under DIR (they pin
+      absolute paths, so DIR must be the same path). Present files are kept.
 """
 from __future__ import annotations
 
@@ -51,9 +56,11 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 import nine_deck_baseline_v1 as ndb
@@ -369,6 +376,39 @@ def evaluate(args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=1))
 
 
+def mirror(args: argparse.Namespace) -> None:
+    root = args.root.resolve()
+
+    def get(path: Path, suffix: str = ""):
+        # RunPod's proxy refuses Python's default user agent.
+        url = f"{args.url}/{path.relative_to(root)}{suffix}"
+        return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "mtg-kernel-mirror"}),
+                                      timeout=600)
+
+    def fetch(path: Path) -> Path:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial = path.with_name(path.name + ".partial")
+            with get(path) as response, partial.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            os.replace(partial, path)
+        return path
+
+    def fetch_tree(path: Path) -> None:
+        with get(path, "/") as response:
+            listing = response.read().decode()
+        for name in re.findall(r'href="([^"?]+)"', listing):
+            (fetch_tree if name.endswith("/") else fetch)(path / name.rstrip("/"))
+
+    fetch(root / "sources.json")
+    fetch_tree(root / "sources")
+    for arm, blocks in (("entities", args.blocks), ("net8", args.opponent_blocks)):
+        for block in blocks:
+            completion = json.loads(fetch(root / arm / f"block-{block:02d}" / "completion.json").read_text(encoding="utf-8"))
+            iteration = json.loads(fetch(Path(completion["iterations"][-1]["path"])).read_text(encoding="utf-8"))
+            fetch_tree(Path(iteration["update"]["path"]).parent)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="op", required=True)
@@ -399,8 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--opponent-arm", choices=("net8", "entities"), default="net8",
                              help="the opponent's arm (entities: an earlier entities checkpoint)")
     eval_parser.add_argument("--learner", choices=("entities", "xgraph"), default="entities")
+    mirror_parser = sub.add_parser("mirror")
+    mirror_parser.add_argument("--url", required=True)
+    mirror_parser.add_argument("--root", type=Path, required=True)
+    mirror_parser.add_argument("--blocks", type=int, nargs="+", required=True)
+    mirror_parser.add_argument("--opponent-blocks", type=int, nargs="+", required=True)
     args = parser.parse_args(argv)
-    (run if args.op == "run" else evaluate)(args)
+    {"run": run, "eval": evaluate, "mirror": mirror}[args.op](args)
     return 0
 
 
