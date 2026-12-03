@@ -92,6 +92,9 @@ const CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-checkpoint/v1";
 const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint/v1";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+/// The most episodes one collection, update or run iteration holds: a whole
+/// 1,620-game nine-deck block fits.
+pub(crate) const MAX_EPISODES_PER_ITERATION: usize = 2048;
 
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
@@ -5881,7 +5884,7 @@ fn execute_command_v1(
             let _gpu = crate::gpu_exact_v1::service::enter_collector_v1();
             let collection_started = std::time::Instant::now();
             ensure(
-                !episodes.is_empty() && episodes.len() <= 1024,
+                !episodes.is_empty() && episodes.len() <= MAX_EPISODES_PER_ITERATION,
                 "invalid collection size",
             )?;
             validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
@@ -6801,7 +6804,7 @@ fn execute_update_inner_v1(
         )?;
     }
     ensure(
-        !trajectories.is_empty() && trajectories.len() <= 1024,
+        !trajectories.is_empty() && trajectories.len() <= MAX_EPISODES_PER_ITERATION,
         "invalid update size",
     )?;
     ensure(

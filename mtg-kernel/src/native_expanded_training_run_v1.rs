@@ -939,8 +939,9 @@ impl NativeExpandedTrainingRunV1 {
         let mut episode_ids = BTreeSet::new();
         for (index, iteration) in self.iterations.iter().enumerate() {
             check(
-                !iteration.episodes.is_empty() && iteration.episodes.len() <= 1024,
-                "iteration requires 1..1024 episodes",
+                !iteration.episodes.is_empty()
+                    && iteration.episodes.len() <= crate::expanded_deck_training_v1::MAX_EPISODES_PER_ITERATION,
+                "iteration requires 1..2048 episodes",
             )?;
             for scheduled in &iteration.episodes {
                 let episode = &scheduled.episode;

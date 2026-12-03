@@ -247,7 +247,7 @@ def panel_config(panel: str, source: dict, opponent: dict, decks: list[dict], ou
     episodes = []
     for case in panel_cases(own_decks):
         if learner_seat is not None and case["seat"] != learner_seat:
-            continue  # one learner-seat half (a collection holds at most 1,024 episodes)
+            continue  # one learner-seat half (a collection held at most 1,024 episodes when panels were split by seat)
         own, other, seat = decks[case["own"]], decks[case["other"]], case["seat"]
         seats = [own, other] if seat == 0 else [other, own]
         episodes.append({

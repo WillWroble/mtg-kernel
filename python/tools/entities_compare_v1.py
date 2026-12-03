@@ -424,7 +424,7 @@ def evaluate(args: argparse.Namespace) -> None:
     decks = ndb.load_decks(Path(__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json")
     scores, by_deck = [], {}
     entropy = {side: [[0.0] * len(ENTROPY_TEMPERATURES), 0] for side in ("learner", "opponent")}
-    for seat in (0, 1):  # a collection holds at most 1,024 episodes
+    for seat in (0, 1):  # a collection held at most 1,024 episodes when panels were split by seat
         for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary,
                                             combat_decisions(args.learner)):
             terminal, episode = trajectory["terminal"], trajectory["episode"]

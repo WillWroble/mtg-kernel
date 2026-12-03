@@ -194,7 +194,7 @@ pub(super) fn collect_parallel_v1(
     validate_collection_workers_v1(workers)?;
     ensure(workers >= 2, "use collect for a single collection worker")?;
     ensure(
-        !episodes.is_empty() && episodes.len() <= 1024,
+        !episodes.is_empty() && episodes.len() <= MAX_EPISODES_PER_ITERATION,
         "invalid collection size",
     )?;
     ensure(
