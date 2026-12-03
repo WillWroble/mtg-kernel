@@ -314,7 +314,8 @@ def entropy_sums(trajectory: dict) -> dict:
         top = max(z)
         w = [math.exp(v - top) for v in z]
         total = sum(w)
-        h = -sum(x / total * math.log(x / total) for x in w if x > 0)
+        # log-sum-exp form: no probability is formed, so none underflows.
+        h = math.log(total) - sum(x * (v - top) for x, v in zip(w, z)) / total
         side = sums["learner" if decision["actor"] == trajectory["episode"]["learner_seat"] else "opponent"]
         side[0] += h / math.log(n)
         side[1] += 1

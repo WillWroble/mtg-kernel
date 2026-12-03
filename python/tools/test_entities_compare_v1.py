@@ -3,6 +3,7 @@ import functools
 import hashlib
 import http.server
 import json
+import struct
 import sys
 import tempfile
 import threading
@@ -184,6 +185,14 @@ class MirrorTests(unittest.TestCase):
                          "iterations/000010/update/checkpoint.json", "iterations/000010/update/update.json")]
         self.assertEqual(copied, sorted(expected))
         self.assertEqual((root / "net8/block-20/iterations/000010/update/checkpoint.json").read_text(), "net8")
+
+
+class EntropyTests(unittest.TestCase):
+    def test_near_greedy_logits_do_not_underflow(self):
+        bits = lambda *v: list(struct.unpack(f"{len(v)}I", struct.pack(f"{len(v)}f", *v)))
+        trajectory = {"episode": {"learner_seat": 0},
+                      "decisions": [{"actor": 0, "logits": bits(1000, -1000, 0)}, {"actor": 1, "logits": bits(0, 0)}]}
+        self.assertEqual(compare.entropy_sums(trajectory), {"learner": [0.0, 1], "opponent": [1.0, 1]})
 
 
 if __name__ == "__main__":
