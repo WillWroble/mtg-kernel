@@ -40,18 +40,19 @@ pub(crate) fn validate_max_prepared_tensor_mebibytes_v1(mebibytes: usize) -> Res
 /// `max_trajectory_batch_mebibytes` on the run config and the prepared update
 /// command, so an update can carry more than about 190 games of about
 /// 2.7 MiB each without changing any existing config (absent means 512 and is
-/// never serialized). Admitted range 1..=4096 MiB: in bytes at most 2^32, so
-/// every sum and comparison against it, all in u64, cannot overflow. It
+/// never serialized). Admitted range 1..=16384 MiB (a whole 1,620-game block
+/// of about 2.7 MiB a game is about 4.3 GiB): in bytes at most 2^34, so every
+/// sum and comparison against it, all in u64, cannot overflow. It
 /// bounds only the batch total; each file keeps its own 512 MiB bound
 /// (`MAX_FILE_BYTES`), and parse-ahead keeps its fixed retention.
 pub(crate) const DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES: usize = 512;
-pub(crate) const MAX_TRAJECTORY_BATCH_MEBIBYTES: usize = 4096;
+pub(crate) const MAX_TRAJECTORY_BATCH_MEBIBYTES: usize = 16384;
 const _: () = assert!((DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES as u64) << 20 == MAX_BATCH_BYTES);
 
 pub(crate) fn validate_max_trajectory_batch_mebibytes_v1(mebibytes: usize) -> Result<(), String> {
     ensure(
         (1..=MAX_TRAJECTORY_BATCH_MEBIBYTES).contains(&mebibytes),
-        "max_trajectory_batch_mebibytes must be in 1..=4096",
+        "max_trajectory_batch_mebibytes must be in 1..=16384",
     )
 }
 
@@ -64,7 +65,7 @@ pub(crate) fn trajectory_batch_bytes_v1(mebibytes: usize) -> u64 {
 /// is `batch_bytes`: the historical 65,536 up to the default batch bound, and
 /// above it in proportion (128 groups per MiB), so a raised
 /// `max_trajectory_batch_mebibytes` admits the games it admits (a 480-game
-/// update has about 64,000). At most 524,288 for 4,096 MiB. The groups' rows
+/// update has about 64,000). At most 2,097,152 for 16,384 MiB. The groups' rows
 /// stay bounded by `max_prepared_tensor_mebibytes`.
 pub(crate) fn preparation_groups_bound_v1(batch_bytes: u64) -> usize {
     let scaled =

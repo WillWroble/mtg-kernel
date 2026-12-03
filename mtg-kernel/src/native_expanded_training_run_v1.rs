@@ -3257,8 +3257,8 @@ mod tests {
 
     /// `max_trajectory_batch_mebibytes`: absent is 512 and never serialized,
     /// so an existing config keeps its wire bytes and identity; an explicit
-    /// 512 shares those bytes; 1..=4096 is admitted on prepared runs; zero,
-    /// anything above 4096 and a serial run are refused; a raised bound is
+    /// 512 shares those bytes; 1..=16384 is admitted on prepared runs; zero,
+    /// anything above 16384 and a serial run are refused; a raised bound is
     /// recorded in run.json, reaches collection validation and reaches the
     /// prepared update command.
     #[test]
@@ -3282,13 +3282,13 @@ mod tests {
             config.max_trajectory_batch_mebibytes = mebibytes;
             config
         };
-        for admitted in [1, 511, 513, 2048, 4096] {
+        for admitted in [1, 511, 513, 2048, 4096, 16384] {
             prepared(admitted).validate_v1().unwrap();
         }
-        for refused in [0, 4097, usize::MAX] {
+        for refused in [0, 16385, usize::MAX] {
             assert_eq!(
                 prepared(refused).validate_v1().unwrap_err(),
-                "max_trajectory_batch_mebibytes must be in 1..=4096"
+                "max_trajectory_batch_mebibytes must be in 1..=16384"
             );
         }
         let raised = prepared(2048);

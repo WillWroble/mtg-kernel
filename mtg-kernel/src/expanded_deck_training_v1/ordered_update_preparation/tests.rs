@@ -746,7 +746,8 @@ fn phase1_preparation_limits_reject_before_dispatch_or_opponent_load() {
         (DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES, 65_536),
         (513, 65_664),
         (2048, 262_144),
-        (MAX_TRAJECTORY_BATCH_MEBIBYTES, 524_288),
+        (4096, 524_288),
+        (MAX_TRAJECTORY_BATCH_MEBIBYTES, 2_097_152),
     ] {
         assert_eq!(
             preparation_groups_bound_v1(trajectory_batch_bytes_v1(mebibytes)),

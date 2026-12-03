@@ -356,7 +356,7 @@ fn an_update_just_over_the_default_batch_bound_runs_when_the_key_allows_it() {
         "trajectory batch exceeds 1 MiB CPU ingestion bound"
     );
     // Out-of-range values are refused before any work.
-    for refused in [0, 4097] {
+    for refused in [0, 16385] {
         assert_eq!(
             execute_v1(prepared(
                 &source,
@@ -365,7 +365,7 @@ fn an_update_just_over_the_default_batch_bound_runs_when_the_key_allows_it() {
                 root.join("refused")
             ))
             .unwrap_err(),
-            "max_trajectory_batch_mebibytes must be in 1..=4096"
+            "max_trajectory_batch_mebibytes must be in 1..=16384"
         );
     }
     // One preparation worker keeps the default, as on the run config; with
@@ -990,10 +990,10 @@ fn the_prepared_command_keeps_its_wire_bytes_at_the_default_bound() {
         execute_v1(ex1_command(None, 2048)).unwrap_err(),
         "max_trajectory_batch_mebibytes applies to prepared updates only"
     );
-    for refused in [0, 4097] {
+    for refused in [0, 16385] {
         assert_eq!(
             execute_v1(ex1_command(Some(2), refused)).unwrap_err(),
-            "max_trajectory_batch_mebibytes must be in 1..=4096"
+            "max_trajectory_batch_mebibytes must be in 1..=16384"
         );
     }
 
@@ -1029,10 +1029,10 @@ fn the_prepared_command_keeps_its_wire_bytes_at_the_default_bound() {
         execute_v1(verified_command(1, 2048)).unwrap_err(),
         "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)"
     );
-    for refused in [0, 4097] {
+    for refused in [0, 16385] {
         assert_eq!(
             execute_v1(verified_command(2, refused)).unwrap_err(),
-            "max_trajectory_batch_mebibytes must be in 1..=4096"
+            "max_trajectory_batch_mebibytes must be in 1..=16384"
         );
     }
 }
