@@ -285,7 +285,8 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
         partial = keep.with_name(keep.name + ".partial")
         shutil.copyfile(pins[0]["path"], partial)
         os.replace(partial, keep)
-    publish(scored_path, {"source": learner, "opponent": opponent, "games": games, "sha256": games_sha256(games)})
+    publish(scored_path, {"format": SCORED_FORMAT, "source": learner, "opponent": opponent, "games": games,
+                          "sha256": games_sha256(games)})
     retire(out)
     return games
 
@@ -303,6 +304,10 @@ def retire(out: Path) -> None:
 
 
 SCORED_KEYS = ("episode", "terminal")
+# The version of a published panel's per-game record (``scored.json``): a
+# panel of another version is set aside and collected again, since its full
+# games are already retired. 2: each game's entropy at ENTROPY_TEMPERATURES.
+SCORED_FORMAT = 2
 
 
 # Temperatures, relative to the one played, at which each decision's entropy
@@ -357,11 +362,12 @@ def verified(receipt_path: Path) -> bool:
 
 
 def scored_games(path: Path, learner: dict, opponent: dict, expected: list[str]) -> list[dict] | None:
-    """A published panel's games if it is exactly this pair's panel and
-    matches its own hash, else None."""
+    """A published panel's games if it is exactly this pair's panel, in
+    SCORED_FORMAT, and matches its own hash, else None."""
     scored = json.loads(path.read_text(encoding="utf-8"))
     games = scored["games"]
-    if (scored.get("sha256") != games_sha256(games) or scored.get("source") != learner
+    if (scored.get("format") != SCORED_FORMAT or scored.get("sha256") != games_sha256(games)
+            or scored.get("source") != learner
             or scored.get("opponent") != opponent
             or any(game["episode"].get("opponent") != opponent for game in games)
             or sorted(game["episode"]["id"] for game in games) != expected):
@@ -413,8 +419,8 @@ def evaluate(args: argparse.Namespace) -> None:
     report = {f"entities_vs_{args.opponent_arm}": win_rate(scores),
               "by_entities_deck": {deck: win_rate(s) for deck, s in sorted(by_deck.items())}}
     if all(count for _, count in entropy.values()):
-        sides = (("entities", "learner"), (args.opponent_arm, "opponent"))
-        at = {str(t): {arm: round(entropy[side][0][i] / entropy[side][1], 4) for arm, side in sides}
+        # By role: in entities self-play both sides are the entities arm.
+        at = {str(t): {side: round(totals[i] / count, 4) for side, (totals, count) in entropy.items()}
               for i, t in enumerate(ENTROPY_TEMPERATURES)}
         report["policy_entropy"] = at["1.0"]
         report["policy_entropy_at"] = at

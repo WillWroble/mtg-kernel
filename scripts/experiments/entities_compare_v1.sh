@@ -203,6 +203,18 @@ workflow() {
         echo "ENTITIES_NET must be entities or xgraph, not $ENTITIES_NET" >&2
         return 2
     fi
+    if [ -z "${EVAL_AGAINST:-}" ] && [ -n "${EVAL_BLOCKS:-}${XGRAPH_TEMPERATURE:-}${MIRROR_URL:-}" ]; then
+        echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE and MIRROR_URL need EVAL_AGAINST" >&2
+        return 2
+    fi
+    if [ -n "${XGRAPH_TEMPERATURE:-}" ] && [ "$xgraph" != 1 ]; then
+        echo "XGRAPH_TEMPERATURE samples the x-graph server; it needs ENTITIES_NET=xgraph" >&2
+        return 2
+    fi
+    if [ -n "${EVAL_AGAINST:-}" ] && [ "$ARMS" != "net8 entities" ]; then
+        echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
+        return 2
+    fi
     if [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
@@ -235,14 +247,6 @@ workflow() {
     CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --release --locked -p mtg-kernel \
         --bin native_expanded_training_run_v1 --bin entities_init_v1 --bin expanded_deck_training_v1
-    if [ -z "${EVAL_AGAINST:-}" ] && [ -n "${EVAL_BLOCKS:-}${XGRAPH_TEMPERATURE:-}${MIRROR_URL:-}" ]; then
-        echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE and MIRROR_URL need EVAL_AGAINST" >&2
-        return 2
-    fi
-    if [ -n "${EVAL_AGAINST:-}" ] && [ "$ARMS" != "net8 entities" ]; then
-        echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
-        return 2
-    fi
     local marks
     marks=${EVAL_BLOCKS:-$(seq "${EVAL_EVERY:-$blocks}" "${EVAL_EVERY:-$blocks}" "$blocks")}
     if [ -n "${MIRROR_URL:-}" ]; then

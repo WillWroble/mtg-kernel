@@ -102,6 +102,16 @@ class SeatTrajectoriesTests(unittest.TestCase):
         self.assertEqual(self.seat(), first)
         self.assertTrue((self.root / "seat-0.other-pair-0" / "scored.json").exists())
 
+    def test_a_panel_in_an_earlier_format_is_set_aside_and_collected_again(self):
+        first = self.seat()
+        scored = self.root / "seat-0" / "scored.json"
+        document = json.loads(scored.read_text())
+        games = [{k: v for k, v in game.items() if k != "entropy"} for game in document["games"]]
+        del document["format"]
+        scored.write_text(json.dumps({**document, "games": games, "sha256": compare.games_sha256(games)}))
+        self.assertEqual(self.seat(), first)
+        self.assertTrue((self.root / "seat-0.other-pair-0" / "scored.json").exists())
+
     def test_a_game_off_its_receipt_hash_is_set_aside_with_its_files(self):
         out = self.root / "seat-0"
         compare.subprocess.run([str(self.binary), self.write_config(out)], check=True)

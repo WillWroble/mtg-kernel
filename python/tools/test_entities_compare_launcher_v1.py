@@ -83,3 +83,20 @@ class RecipeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvaluatorSettingsTests(unittest.TestCase):
+    """The evaluator's settings are refused before anything is built."""
+
+    def refused(self, env: str) -> str:
+        run = subprocess.run(["bash", "-c", f'source "{SCRIPT}"; {env} workflow "$(mktemp -d)" 100'],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        return run.stderr
+
+    def test_a_temperature_needs_the_xgraph_server(self):
+        self.assertIn("needs ENTITIES_NET=xgraph", self.refused("EVAL_AGAINST=20 XGRAPH_TEMPERATURE=0.5"))
+
+    def test_an_evaluator_trains_no_single_arm(self):
+        self.assertIn("leave ARMS unset", self.refused("EVAL_AGAINST=20 ARMS=entities"))
+
