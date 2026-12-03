@@ -239,6 +239,10 @@ workflow() {
         echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE and MIRROR_URL need EVAL_AGAINST" >&2
         return 2
     fi
+    if [ -n "${EVAL_AGAINST:-}" ] && [ "$ARMS" != "net8 entities" ]; then
+        echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
+        return 2
+    fi
     local marks
     marks=${EVAL_BLOCKS:-$(seq "${EVAL_EVERY:-$blocks}" "${EVAL_EVERY:-$blocks}" "$blocks")}
     if [ -n "${MIRROR_URL:-}" ]; then

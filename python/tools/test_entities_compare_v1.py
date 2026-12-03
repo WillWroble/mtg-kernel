@@ -185,6 +185,11 @@ class MirrorTests(unittest.TestCase):
                          "iterations/000010/update/checkpoint.json", "iterations/000010/update/update.json")]
         self.assertEqual(copied, sorted(expected))
         self.assertEqual((root / "net8/block-20/iterations/000010/update/checkpoint.json").read_text(), "net8")
+        # A block regenerated since replaces the earlier copy.
+        (served / "entities/block-40/iterations/000010/update/checkpoint.json").write_text("regenerated")
+        compare.main(["mirror", "--url", f"http://127.0.0.1:{server.server_port}", "--root", str(root),
+                      "--blocks", "40", "--opponent-blocks", "20"])
+        self.assertEqual((root / "entities/block-40/iterations/000010/update/checkpoint.json").read_text(), "regenerated")
 
 
 class EntropyTests(unittest.TestCase):

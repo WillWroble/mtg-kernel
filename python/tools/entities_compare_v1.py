@@ -51,7 +51,8 @@ CLI:
       Copies from URL, serving another comparison's ROOT, what evaluating
       the entities blocks N against net-8's blocks K reads: the sources and
       those blocks' final checkpoints, at the same paths under DIR (they pin
-      absolute paths, so DIR must be the same path). Present files are kept.
+      absolute paths, so DIR must be the same path). Every file is copied
+      again, so a block regenerated since an earlier copy is never stale.
 """
 from __future__ import annotations
 
@@ -417,12 +418,11 @@ def mirror(args: argparse.Namespace) -> None:
                                       timeout=600)
 
     def fetch(path: Path) -> Path:
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            partial = path.with_name(path.name + ".partial")
-            with get(path) as response, partial.open("wb") as out:
-                shutil.copyfileobj(response, out)
-            os.replace(partial, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial")
+        with get(path) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        os.replace(partial, path)
         return path
 
     def fetch_tree(path: Path) -> None:

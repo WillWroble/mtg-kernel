@@ -471,4 +471,6 @@ The changed Python modules compiled and the diff passed its whitespace check. I 
 
 **Medium · Evaluator-only mode can exit successfully without producing a report.** With `EVAL_AGAINST` set and `ARMS=entities` or `ARMS=net8`, the launcher skips training and then skips evaluation at every mark. Apply the arm filter only to training runs, or reject this combination before building and mirroring. Check that evaluator-only mode writes the requested report or exits with a configuration error. [Milestone loop](https://github.com/WillWroble/mtg-kernel/blob/1c51f8e57d/scripts/experiments/entities_compare_v1.sh#L355-L374)
 
+**Resolved (both findings).** `mirror` now copies every file again, so a regenerated block replaces the earlier copy (the HTTP test mirrors twice after replacing a block's checkpoint), and the launcher refuses `EVAL_AGAINST` with `ARMS` set before it mirrors or evaluates.
+
 All 14 comparison and launcher tests passed, including the first-copy HTTP mirror test. The two findings are based on source inspection. The prior combat-mode reuse finding still applies to mirrored evaluations because they use the same seat cache.
