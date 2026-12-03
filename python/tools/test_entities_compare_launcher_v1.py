@@ -100,3 +100,8 @@ class EvaluatorSettingsTests(unittest.TestCase):
     def test_an_evaluator_trains_no_single_arm(self):
         self.assertIn("leave ARMS unset", self.refused("EVAL_AGAINST=20 ARMS=entities"))
 
+
+    def test_the_a48_baseline_needs_the_xgraph_gpu_comparison(self):
+        self.assertIn("A48_BASELINE trains both arms", self.refused("A48_BASELINE=1"))
+        self.assertIn("A48_BASELINE trains both arms",
+                      self.refused("A48_BASELINE=1 GPU=1 ENTITIES_NET=xgraph MERGE=16"))

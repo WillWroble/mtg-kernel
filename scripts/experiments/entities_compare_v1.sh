@@ -53,6 +53,18 @@
 # mark, and XGRAPH_TEMPERATURE=T samples the entities net at temperature T
 # (gpu_server.py --temperature; ROOT/eval-eNN-nKK-tT.json).
 #
+# A48_BASELINE=1 (with GPU=1 ENTITIES_NET=xgraph) compares each net under
+# its own algorithm against Jack's fixed opponent A48: net-8 trains on his
+# CPU trainer unchanged (10-game updates, the baseline's learning rate; no
+# net-8 server, so every net-8 scores on the CPU); the x-graph entities net
+# trains by PPO on its server, one update per 1,620-game block (MERGE 162,
+# PPO_LR default 1e-4, PPO_CLIP default 0.2, PPO_MINIBATCH default 64 whole
+# decisions, one pass), its block-start games playing the previous block's
+# net. A48 (huggingface.co/mtg-kernel/archon-1-pauper, its SHA256SUMS
+# checked, rebound to this build by rebind_card_db_v1.py) is both arms' fixed
+# opponent (sources entry a48), and every EVAL_EVERY mark plays each arm's
+# checkpoint against it (ROOT/eval-ARM-NN-a48.json).
+#
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
 # block N+1.
@@ -184,6 +196,41 @@ rollback_entities() {
     echo "$(date -u) rolled the entities arm back to block $n" > "$before/rolled-back"
 }
 
+# Adds A48 to ROOT/sources.json as entry a48, once: Jack's released
+# checkpoint (its SHA256SUMS checked, the checkpoint the one his manifests
+# pin), rebound to this build's card database.
+A48_RELEASE=https://huggingface.co/mtg-kernel/archon-1-pauper/resolve/main
+A48_CHECKPOINT=beb86b4116c6eaa8406f12eb391adde1a637e063375740ea0b9812251bcff4a4
+add_a48_source() {
+    python3 -c 'import json, sys; sys.exit("a48" in json.load(open(sys.argv[1])))' "$ROOT/sources.json" || return 0
+    local release=$ROOT/sources/a48-release file card_db
+    mkdir -p "$release"
+    curl -fsSL --retry 3 "$A48_RELEASE/SHA256SUMS" -o "$release/SHA256SUMS"
+    grep -q "^$A48_CHECKPOINT  weights/$A48_CHECKPOINT.json$" "$release/SHA256SUMS"
+    for file in $(awk '{print $2}' "$release/SHA256SUMS"); do
+        mkdir -p "$release/$(dirname "$file")"
+        curl -fsSL --retry 3 "$A48_RELEASE/$file" -o "$release/$file"
+    done
+    (cd "$release" && sha256sum -c --quiet SHA256SUMS)
+    # This build's card database: its own fresh net-8's initialization target.
+    card_db=$(python3 - "$ROOT/sources.json" <<'PY'
+import json, sys
+play_import = json.load(open(json.load(open(sys.argv[1]))["net8"]["play_import"]["path"]))
+print(json.load(open(play_import["initialization"]["path"]))["target"]["card_db_hash"])
+PY
+)
+    python3 python/tools/rebind_card_db_v1.py rebind --release "$release/weights" --card-db-hash "$card_db" \
+        --out "$ROOT/sources/a48" > "$ROOT/sources/a48.json"
+    python3 - "$ROOT/sources.json" "$ROOT/sources/a48.json" <<'PY'
+import json, os, sys
+sources = json.load(open(sys.argv[1]))
+sources["a48"] = json.load(open(sys.argv[2]))
+with open(sys.argv[1] + ".partial", "w") as out:
+    json.dump(sources, out, indent=1)
+os.replace(sys.argv[1] + ".partial", sys.argv[1])
+PY
+}
+
 # The workflow itself, run under the deadline by `main`.
 workflow() {
     ROOT=$(realpath -m "$1")
@@ -215,7 +262,21 @@ workflow() {
         echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
         return 2
     fi
-    if [ "${GPU:-0}" = 1 ]; then
+    if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] || [ "$ARMS" != "net8 entities" ] \
+            || [ -n "${EVAL_AGAINST:-}${MERGE:-}${LR:-}" ]; }; then
+        echo "A48_BASELINE trains both arms with GPU=1 ENTITIES_NET=xgraph, without EVAL_AGAINST, MERGE or LR" >&2
+        return 2
+    fi
+    if [ "${A48_BASELINE:-0}" = 1 ]; then
+        ENTITIES_GPU=1
+        # Net-8's collection takes one worker per game of its 10-game update;
+        # the entities collection one thread per game of its block.
+        ARM_WORKERS[net8]=10
+        ARM_WORKERS[entities]=160
+        ARM_ARGS[net8]="--fixed-source a48"
+        ARM_ARGS[entities]="--merge 162 --learning-rate ${PPO_LR:-1e-4} --max-batch-mebibytes 16384 \
+--fixed-source a48 --previous-block-opponent"
+    elif [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
         for arm in $ARMS; do
@@ -310,7 +371,7 @@ workflow() {
                 return 1
             }
         fi
-        if [ "${GPU:-0}" = 1 ]; then
+        if [ "${GPU:-0}" = 1 ] && [ "${A48_BASELINE:-0}" != 1 ]; then
             python3 python/tools/entities_gpu_v1/net8_check.py --device cuda > "$ROOT/net8_check.log" 2>&1 || {
                 echo "the net-8 GPU check failed; see $ROOT/net8_check.log" >&2
                 return 1
@@ -329,6 +390,7 @@ workflow() {
                 rm -f "$ROOT/$replica.sock"
                 python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/$replica.sock" --device cuda \
                     --stats 300 --logit-cap "${XGRAPH_LOGIT_CAP:-0}" --temperature "${XGRAPH_TEMPERATURE:-1}" \
+                    ${A48_BASELINE:+--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}"} \
                     > "$ROOT/$replica-server.log" 2>&1 &
                 servers="$servers $!"
                 names+=("$replica")
@@ -348,7 +410,8 @@ workflow() {
             fi
         done
         if [ "$xgraph" = 1 ]; then
-            export MTG_XGRAPH_SERVER="$ROOT/xgraph.sock" MTG_NET8_SERVER="$ROOT/net8.sock"
+            export MTG_XGRAPH_SERVER="$ROOT/xgraph.sock"
+            [ "${A48_BASELINE:-0}" = 1 ] || export MTG_NET8_SERVER="$ROOT/net8.sock"
             MTG_XGRAPH_SCORE_SERVERS=$(IFS=,; echo "${scoring[*]}")
             export MTG_XGRAPH_SCORE_SERVERS
             # The sources once, the x-graph container made by its server.
@@ -356,6 +419,7 @@ workflow() {
                 target/release/entities_init_v1 xsources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
                 mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
             fi
+            [ "${A48_BASELINE:-0}" = 1 ] && add_a48_source
         else
             export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
             if [ "${GPU:-0}" = 1 ]; then
@@ -380,6 +444,16 @@ workflow() {
                 --binary target/release/native_expanded_training_run_v1 "${learner[@]}"
         fi
         [ "$ARMS" = "net8 entities" ] || continue
+        if [ "${A48_BASELINE:-0}" = 1 ]; then
+            local arm
+            for arm in net8 entities; do
+                python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
+                    --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
+                    --binary target/release/expanded_deck_training_v1 \
+                    --out "$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")" "${learner[@]}"
+            done
+            continue
+        fi
         # Every time: the evaluator reuses seat collections of this exact
         # checkpoint pair and collects again for any other.
         python3 python/tools/entities_compare_v1.py eval \
