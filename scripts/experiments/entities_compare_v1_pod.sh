@@ -10,8 +10,8 @@
 # entities_compare_v1.sh on the remaining budget, with results under
 # /workspace/compare and this log in /workspace/compare.log. /workspace is
 # the pod's (network) volume, so results survive the pod; a new pod on the
-# same volume resumes. However this ends, the pod is stopped; after a
-# failure it first waits GRACE seconds (default 0), so its log can be read.
+# same volume resumes. However this ends, the pod is stopped, after first
+# waiting GRACE seconds (default 0) so its log and results can be read.
 set -euo pipefail
 COMMIT=$1
 BLOCKS=$2
@@ -29,8 +29,8 @@ stop_pod() {
 }
 finish() {
     local status=$1
-    if [ "$status" != 0 ] && [ "$GRACE" -gt 0 ]; then
-        echo "== $(date -u) failed with status $status; stopping the pod in $GRACE s"
+    if [ "$GRACE" -gt 0 ]; then
+        echo "== $(date -u) ended with status $status; stopping the pod in $GRACE s"
         sleep "$GRACE"
     fi
     if ! stop_pod && [ "$status" = 0 ]; then
