@@ -8,7 +8,7 @@
 # then, within that deadline, installs the pinned Rust toolchain if missing,
 # checks out COMMIT under /workspace/mtg-kernel, and runs
 # entities_compare_v1.sh on the remaining budget, with results under
-# /workspace/compare and this log in /workspace/compare.log. /workspace is
+# COMPARE_DIR (default /workspace/compare) and this log in COMPARE_DIR.log. /workspace is
 # the pod's (network) volume, so results survive the pod; a new pod on the
 # same volume resumes. However this ends, the pod is stopped, after first
 # waiting GRACE seconds (default 0) so its log and results can be read.
@@ -19,7 +19,8 @@ MAX_HOURS=$3
 GRACE=${GRACE:-0}
 RAW=https://raw.githubusercontent.com/WillWroble/mtg-kernel/$COMMIT/scripts/experiments
 REPO=/workspace/mtg-kernel
-exec >> /workspace/compare.log 2>&1
+COMPARE_DIR=${COMPARE_DIR:-/workspace/compare}
+exec >> "$COMPARE_DIR.log" 2>&1
 echo "== $(date -u) start: commit $COMMIT, ${ARMS:-net8 entities}, $BLOCKS blocks, $MAX_HOURS h"
 
 # A minimal stop until the full helper (bounded retries, API fallback) is
@@ -67,5 +68,5 @@ if [ "$budget" -le 0 ]; then
 fi
 timeout --kill-after=60 "${budget}s" bash -c "set -euo pipefail; $(declare -f setup); REPO=$REPO COMMIT=$COMMIT setup"
 export PATH="$HOME/.cargo/bin:$PATH"
-STOP_POD=0 "$REPO/scripts/experiments/entities_compare_v1.sh" /workspace/compare "$BLOCKS" \
+STOP_POD=0 "$REPO/scripts/experiments/entities_compare_v1.sh" "$COMPARE_DIR" "$BLOCKS" \
     "$(awk -v s="$(left)" 'BEGIN { printf "%.6f", s / 3600 }')"
