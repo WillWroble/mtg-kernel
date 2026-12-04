@@ -62,8 +62,11 @@
 # decisions, one pass), its block-start games playing the previous block's
 # net. A48 (huggingface.co/mtg-kernel/archon-1-pauper, its SHA256SUMS
 # checked, rebound to this build by rebind_card_db_v1.py) is both arms' fixed
-# opponent (sources entry a48), and every EVAL_EVERY mark plays each arm's
-# checkpoint against it (ROOT/eval-ARM-NN-a48.json).
+# opponent (sources entry a48). Each arm runs on its own (a48_arm_loop):
+# every EVAL_EVERY mark plays its checkpoint against A48
+# (ROOT/eval-ARM-NN-a48.json), the entities arm only every
+# ENTITIES_PANEL_EVERY marks, and every block records its own A48 training
+# games' win rate (ARM/block-NN.a48.json).
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -231,6 +234,28 @@ os.replace(sys.argv[1] + ".partial", sys.argv[1])
 PY
 }
 
+# One arm of the A48 comparison on its own: at every mark, its blocks up to
+# the mark, then its checkpoint against A48 (ROOT/eval-ARM-NN-a48.json),
+# half the CPUs for that evaluation since the other arm runs alongside.
+# The entities arm plays that panel every ENTITIES_PANEL_EVERY marks
+# (default 5); between them its blocks' own A48 training games
+# (ARM/block-NN.a48.json, --record-fixed-games) measure it.
+a48_arm_loop() {
+    local arm=$1 mark
+    for mark in $marks; do
+        ARMS=$arm run_arms python3 python/tools/entities_compare_v1.py run \
+            --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
+            --binary target/release/native_expanded_training_run_v1 "${learner[@]}" || return 1
+        if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then
+            python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
+                --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / 2 ))" \
+                --binary target/release/expanded_deck_training_v1 \
+                --out "$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")" "${learner[@]}" \
+                >> "$ROOT/$arm.log" 2>&1 || return 1
+        fi
+    done
+}
+
 # The workflow itself, run under the deadline by `main`.
 workflow() {
     ROOT=$(realpath -m "$1")
@@ -273,9 +298,9 @@ workflow() {
         # the entities collection one thread per game of its block.
         ARM_WORKERS[net8]=10
         ARM_WORKERS[entities]=160
-        ARM_ARGS[net8]="--fixed-source a48"
+        ARM_ARGS[net8]="--fixed-source a48 --record-fixed-games"
         ARM_ARGS[entities]="--merge 162 --learning-rate ${PPO_LR:-1e-4} --max-batch-mebibytes 16384 \
---fixed-source a48 --previous-block-opponent"
+--fixed-source a48 --previous-block-opponent --record-fixed-games"
     elif [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
@@ -433,6 +458,14 @@ workflow() {
         echo "BLOCKS ($blocks) must be a multiple of EVAL_EVERY ($every)" >&2
         return 2
     fi
+    if [ "${A48_BASELINE:-0}" = 1 ]; then
+        local net8 entities failed=0
+        a48_arm_loop net8 & net8=$!
+        a48_arm_loop entities & entities=$!
+        wait "$net8" || failed=1
+        wait "$entities" || failed=1
+        return "$failed"
+    fi
     for mark in $marks; do
         local out against=()
         out=$ROOT/eval-block-$(printf %02d "$mark").json
@@ -445,16 +478,6 @@ workflow() {
                 --binary target/release/native_expanded_training_run_v1 "${learner[@]}"
         fi
         [ "$ARMS" = "net8 entities" ] || continue
-        if [ "${A48_BASELINE:-0}" = 1 ]; then
-            local arm
-            for arm in net8 entities; do
-                python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
-                    --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(nproc)" \
-                    --binary target/release/expanded_deck_training_v1 \
-                    --out "$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")" "${learner[@]}"
-            done
-            continue
-        fi
         # Every time: the evaluator reuses seat collections of this exact
         # checkpoint pair and collects again for any other.
         python3 python/tools/entities_compare_v1.py eval \

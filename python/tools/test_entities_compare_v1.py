@@ -220,6 +220,39 @@ class OpponentTests(unittest.TestCase):
                                 (3, "block-02", {"id": "fresh", "checkpoint": "block-01"})])
 
 
+class FixedGamesTests(unittest.TestCase):
+    """record_fixed_games: the block's fixed-opponent games' win rate, from its game files before pruning."""
+
+    def block(self, kinds_and_rewards):
+        native = Path(tempfile.mkdtemp()) / "block-03"
+        collect = native / "iterations" / "000000" / "attempt-000000" / "collect"
+        collect.mkdir(parents=True)
+        episodes, pins = [], []
+        for k, (opponent, reward) in enumerate(kinds_and_rewards):
+            episodes.append({"episode": {"id": f"e{k}"}, "opponent": opponent})
+            path = collect / f"episode-{k:04d}.json"
+            seat = k % 2
+            path.write_text(json.dumps({"episode": {"id": f"e{k}", "learner_seat": seat},
+                                        "terminal": {"terminal_reward": [reward, -reward][::1 if seat == 0 else -1]}}))
+            pins.append({"path": str(path)})
+        (collect / "collection.json").write_text(json.dumps({"trajectories": pins}))
+        native.with_suffix(".config.json").write_text(json.dumps({"iterations": [{"episodes": episodes}]}))
+        return native
+
+    def test_counts_only_the_fixed_opponents_games(self):
+        a48, other = {"kind": "fixed", "id": "a48"}, {"kind": "current"}
+        native = self.block([(a48, 1), (a48, -1), (a48, 1), (other, -1), (other, -1), (a48, 0)])
+        out = native.parent / "block-03.a48.json"
+        compare.record_fixed_games(native, out, "a48")
+        self.assertEqual(json.loads(out.read_text())["fixed_games"], compare.win_rate([1.0, 0.0, 1.0, 0.5]))
+
+    def test_a_missing_fixed_game_is_refused(self):
+        native = self.block([({"kind": "fixed", "id": "a48"}, 1)])
+        (native / "iterations/000000/attempt-000000/collect/collection.json").write_text('{"trajectories": []}')
+        with self.assertRaises(SystemExit):
+            compare.record_fixed_games(native, native.parent / "x.json", "a48")
+
+
 class MirrorTests(unittest.TestCase):
     """A served comparison ROOT's sources and final checkpoints, copied to the same path."""
 

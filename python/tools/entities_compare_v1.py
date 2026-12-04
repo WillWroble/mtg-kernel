@@ -26,7 +26,9 @@ CLI:
   default (e.g. a48, made by ``rebind_card_db_v1``); with
   ``--previous-block-opponent`` the baseline's block-start games play the
   previous block's final checkpoint instead, for a lineage whose block is one
-  update, whose block start is the current net.)
+  update, whose block start is the current net; ``--record-fixed-games``
+  writes each block's win rate in its games against the fixed opponent to
+  ARM/block-NN.KEY.json before its games are pruned.)
   (``--learner xgraph``: the entities arm is the x-graph learner, MageZero's
   entity net on XMage graphs, source ``xgraph`` of ``entities_init_v1
   xsources``, and every episode of both arms and of the evaluation plays
@@ -148,6 +150,32 @@ def final_checkpoint(native: Path) -> dict:
     return update["checkpoint"]
 
 
+def record_fixed_games(native: Path, out: Path, fixed_id: str) -> None:
+    """Writes a finished block's games against its fixed opponent (the
+    schedule's fixed-kind games: 324 of a block's 1,620) as ``out``, once,
+    before ``prune_block`` deletes the games: the learner's win rate with its
+    95% interval, a draw counting half. For a lineage of one update per block
+    these games are all played by the block's starting checkpoint (the
+    previous block's final one); otherwise by every checkpoint along the
+    block."""
+    if out.exists():
+        return
+    config = json.loads(native.with_suffix(".config.json").read_text(encoding="utf-8"))
+    ids = {e["episode"]["id"] for it in config["iterations"] for e in it["episodes"]
+           if e["opponent"] == {"kind": "fixed", "id": fixed_id}}
+    scores = []
+    for receipt in sorted(native.glob("iterations/*/attempt-*/collect/collection.json")):
+        for pin in json.loads(receipt.read_text(encoding="utf-8"))["trajectories"]:
+            trajectory = json.loads(Path(pin["path"]).read_bytes())
+            episode = trajectory["episode"]
+            if episode["id"] in ids:
+                reward = trajectory["terminal"]["terminal_reward"][episode["learner_seat"]]
+                scores.append(1.0 if reward > 0 else 0.0 if reward < 0 else 0.5)
+    if len(scores) != len(ids):
+        raise SystemExit(f"{native}: {len(scores)} games against {fixed_id}, not the schedule's {len(ids)}")
+    publish(out, {"opponent": fixed_id, "fixed_games": win_rate(scores)})
+
+
 def prune_block(native: Path) -> None:
     """Deletes a finished block's bulk (about 100 MB per iteration): every
     game file, and every update's outputs but its receipt, except the last
@@ -236,6 +264,8 @@ def run(args: argparse.Namespace) -> None:
                 restart(args.arm, block, path, native, "refused resume")
             if limit:
                 return
+        if args.record_fixed_games:
+            record_fixed_games(native, root / f"block-{block:02d}.{fixed_id}.json", fixed_id)
         prune_block(native)
         previous, source = source, {**fresh, "checkpoint": final_checkpoint(native)}
         print(json.dumps({"arm": args.arm, "block": block, "final_checkpoint": source["checkpoint"]}), flush=True)
@@ -506,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--fixed-source", default="net8", help="the sources entry of the fixed opponent")
     run_parser.add_argument("--previous-block-opponent", action="store_true",
                             help="the block-start games play the previous block's final checkpoint")
+    run_parser.add_argument("--record-fixed-games", action="store_true",
+                            help="before pruning, record each block's win rate in its fixed-opponent games")
     eval_parser = sub.add_parser("eval")
     eval_parser.add_argument("--sources", type=Path, required=True)
     eval_parser.add_argument("--blocks", type=int, required=True)
