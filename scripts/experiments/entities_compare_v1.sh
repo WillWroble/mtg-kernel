@@ -241,16 +241,23 @@ PY
 # (default 5); between them its blocks' own A48 training games
 # (ARM/block-NN.a48.json, --record-fixed-games) measure it.
 a48_arm_loop() {
-    local arm=$1 mark
+    local arm=$1 mark panel out
     for mark in $marks; do
+        panel=0
+        if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then panel=1; fi
+        out=$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")
+        # A resumed run skips every finished mark at once: walking them one by
+        # one costs a pass over all earlier blocks each.
+        if [ -e "$ROOT/$arm/$(printf block-%02d "$mark")/completion.json" ] && { [ "$panel" = 0 ] || [ -s "$out" ]; }; then
+            continue
+        fi
         ARMS=$arm run_arms python3 python/tools/entities_compare_v1.py run \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
             --binary target/release/native_expanded_training_run_v1 "${learner[@]}" || return 1
-        if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then
+        if [ "$panel" = 1 ]; then
             python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
                 --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / 2 ))" \
-                --binary target/release/expanded_deck_training_v1 \
-                --out "$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")" "${learner[@]}" \
+                --binary target/release/expanded_deck_training_v1 --out "$out" "${learner[@]}" \
                 >> "$ROOT/$arm.log" 2>&1 || return 1
         fi
     done
