@@ -44,6 +44,8 @@ and value targets are the request's (GAE, as the A2C step's).
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
 import hashlib
 import io
 import os
@@ -220,6 +222,23 @@ def train(model: Model, header: dict, arrays: dict) -> dict:
         except Exception:
             model.states.pop(header["state"], None)  # possibly stepped: a retry reloads the named container
             raise
+        finally:
+            release_memory()
+
+
+def release_memory() -> None:
+    """Returns an update's freed memory to the system (a whole-block update
+    holds every state of its 1,620 games) and logs the process's resident size."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass  # not glibc
+    with open("/proc/self/statm") as statm:
+        resident = int(statm.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    print(f"train: resident {resident / 2**30:.1f} GiB", flush=True)
 
 
 def train_held(model: Model, header: dict, arrays: dict) -> dict:
@@ -239,6 +258,7 @@ def train_held(model: Model, header: dict, arrays: dict) -> dict:
     for group in held.opt.param_groups:
         group["lr"] = header["lr"]
     if PPO_CLIP:
+        parts = None  # the whole update's prepared chunks: PPO prepares each minibatch itself
         policy_term, value_term = ppo_steps(held, states, rows, behavior, coefficient)
     else:
         held.opt.zero_grad(set_to_none=True)
