@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import http.server
 import json
+import shutil
 import struct
 import sys
 import tempfile
@@ -245,6 +246,13 @@ class FixedGamesTests(unittest.TestCase):
         out = native.parent / "block-03.a48.json"
         compare.record_fixed_games(native, out, "a48")
         self.assertEqual(json.loads(out.read_text())["fixed_games"], compare.win_rate([1.0, 0.0, 1.0, 0.5]))
+
+    def test_a_pruned_block_has_nothing_to_record(self):
+        native = self.block([({"kind": "fixed", "id": "a48"}, 1)])
+        shutil.rmtree(native / "iterations/000000/attempt-000000/collect")
+        out = native.parent / "block-03.a48.json"
+        compare.record_fixed_games(native, out, "a48")
+        self.assertFalse(out.exists())
 
     def test_a_missing_fixed_game_is_refused(self):
         native = self.block([({"kind": "fixed", "id": "a48"}, 1)])

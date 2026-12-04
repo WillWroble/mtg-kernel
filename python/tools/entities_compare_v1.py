@@ -157,14 +157,15 @@ def record_fixed_games(native: Path, out: Path, fixed_id: str) -> None:
     95% interval, a draw counting half. For a lineage of one update per block
     these games are all played by the block's starting checkpoint (the
     previous block's final one); otherwise by every checkpoint along the
-    block."""
-    if out.exists():
+    block. A block already pruned (no game left) has nothing to record."""
+    receipts = sorted(native.glob("iterations/*/attempt-*/collect/collection.json"))
+    if out.exists() or not receipts:
         return
     config = json.loads(native.with_suffix(".config.json").read_text(encoding="utf-8"))
     ids = {e["episode"]["id"] for it in config["iterations"] for e in it["episodes"]
            if e["opponent"] == {"kind": "fixed", "id": fixed_id}}
     scores = []
-    for receipt in sorted(native.glob("iterations/*/attempt-*/collect/collection.json")):
+    for receipt in receipts:
         for pin in json.loads(receipt.read_text(encoding="utf-8"))["trajectories"]:
             trajectory = json.loads(Path(pin["path"]).read_bytes())
             episode = trajectory["episode"]
