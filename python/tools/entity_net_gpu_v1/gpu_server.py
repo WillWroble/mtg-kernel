@@ -4,7 +4,7 @@ Adam step.
 
     MAGEZERO_SRC=.../src/magezero python gpu_server.py --socket PATH [--device cuda]
         [--max-batch 256] [--stats SECONDS] [--logit-cap CAP] [--temperature T]
-        [--ppo-clip CLIP [--minibatch 64]]
+        [--ppo-clip CLIP [--minibatch 64] [--epochs 1]]
 
 Framing as ``entities_gpu_v1/server.py`` (a little-endian u32 header length,
 a JSON header, then the header's arrays). The kernel's checkpoint is a
@@ -34,10 +34,10 @@ divides the scored logits (after the cap) by T, so games sample at
 temperature T (training is unchanged; for evaluations only).
 
 ``--ppo-clip CLIP`` (0, the default, is the one GAE Adam step above) makes a
-train request one pass of clipped-surrogate PPO (``gpu_wire_v1.ppo_terms``)
+train request EPOCHS passes (``--epochs``, default 1) of clipped-surrogate PPO (``gpu_wire_v1.ppo_terms``)
 over its decisions: each decision's behavior log-probability is scored first
-with the held weights, the ones that played the update's games, then the
-decisions are shuffled and every MINIBATCH (``--minibatch``, default 64)
+with the held weights, the ones that played the update's games, then each pass
+shuffles the decisions afresh and every MINIBATCH (``--minibatch``, default 64)
 whole decisions take one Adam step at the request's ``lr``; the advantages
 and value targets are the request's (GAE, as the A2C step's).
 """
@@ -73,6 +73,7 @@ LOGIT_CAP = 0.0  # --logit-cap
 TEMPERATURE = 1.0  # --temperature
 PPO_CLIP = 0.0  # --ppo-clip
 MINIBATCH = 64  # --minibatch
+EPOCHS = 1  # --epochs
 # XGRAPH_NODE_CACHE=SLOTS: scoring reads local-pass outputs of nodes seen before from a node cache per held
 # state (entity_net.down_keys); 0, the default, computes every node.
 NODE_CACHE = int(os.environ.get("XGRAPH_NODE_CACHE", 0))
@@ -303,11 +304,12 @@ def behavior_log_probs(held: Held, states: list[dict], rows: list[dict], spans: 
 
 def ppo_steps(held: Held, states: list[dict], rows: list[dict], behavior: torch.Tensor,
               coefficient: float) -> tuple[float, float]:
-    """One pass of PPO over the update's decisions, shuffled (seeded by the
-    held step), MINIBATCH whole decisions per Adam step: the mean policy and
-    value terms over the decisions."""
+    """EPOCHS passes of PPO over the update's decisions, each shuffled (seeded
+    by the held step), MINIBATCH whole decisions per Adam step: the mean policy
+    and value terms over the decisions and passes."""
     starts = [k for k, r in enumerate(rows) if r["first"]] + [len(rows)]
-    order = torch.randperm(len(behavior), generator=torch.Generator().manual_seed(held.step)).tolist()
+    order = [k for e in range(EPOCHS) for k in
+             torch.randperm(len(behavior), generator=torch.Generator().manual_seed(held.step + e)).tolist()]
     policy_term = value_term = clipped = 0.0
     for at in range(0, len(order), MINIBATCH):
         picked = order[at:at + MINIBATCH]
@@ -323,7 +325,8 @@ def ppo_steps(held: Held, states: list[dict], rows: list[dict], behavior: torch.
         value_term += value.item() * len(picked)
         clipped += ((ratio - 1).abs() > PPO_CLIP).sum().item()
     n = len(order)
-    print(f"ppo: {-(-n // MINIBATCH)} steps over {n} decisions, clip fraction {clipped / n:.4f}", flush=True)
+    print(f"ppo: {-(-n // MINIBATCH)} steps over {n // EPOCHS} decisions x {EPOCHS}, clip fraction {clipped / n:.4f}",
+          flush=True)
     return policy_term / n, value_term / n
 
 
@@ -385,9 +388,11 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--ppo-clip", type=float, default=0.0)
     parser.add_argument("--minibatch", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=1)
     args = parser.parse_args()
-    global LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH
-    LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH = args.logit_cap, args.temperature, args.ppo_clip, args.minibatch
+    global LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH, EPOCHS
+    LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH, EPOCHS = (args.logit_cap, args.temperature, args.ppo_clip,
+                                                           args.minibatch, args.epochs)
     if not TEMPERATURE > 0:
         raise SystemExit(f"the temperature must be positive, not {TEMPERATURE}")
     if not (0 <= PPO_CLIP < 1 and MINIBATCH > 0):

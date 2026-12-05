@@ -18,7 +18,8 @@ BLOCKS=$2
 MAX_HOURS=$3
 GRACE=${GRACE:-0}
 RAW=https://raw.githubusercontent.com/WillWroble/mtg-kernel/$COMMIT/scripts/experiments
-REPO=/workspace/mtg-kernel
+# REPO: the checkout, one per pod when pods overlap.
+REPO=${REPO:-/workspace/mtg-kernel}
 COMPARE_DIR=${COMPARE_DIR:-/workspace/compare}
 exec >> "$COMPARE_DIR.log" 2>&1
 echo "== $(date -u) start: commit $COMMIT, ${ARMS:-net8 entities}, $BLOCKS blocks, $MAX_HOURS h"

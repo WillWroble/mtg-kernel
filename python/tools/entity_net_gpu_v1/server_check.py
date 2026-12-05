@@ -148,9 +148,16 @@ def main() -> int:
         ppo = server.score_batch(model, {"state": reply["state"]}, packed(states), 256)
         for lo, hi, k in ((0, 2, 1), (5, 7, 1)):
             assert probability(ppo["logits"], lo, hi, k) > probability(first["logits"], lo, hi, k)
+        # two passes take twice the steps
+        server.EPOCHS = 2
+        model = server.Model(args.device)
+        model.load(fresh, (tmp / "c0").read_bytes())
+        reply = server.train(model, {"state": fresh, "out": str(tmp / "p2"), "lr": 1e-2, "value_coefficient": 0.5,
+                                     "batch": len(joint), "rows": ppo_rows}, packed(states))
+        assert model.get(reply["state"]).step == reply["adam_step"] == 4 and np.isfinite(reply["loss"])
     finally:
-        server.PPO_CLIP, server.MINIBATCH = 0.0, 64
-    print("PPO: behavior scored as played, 2 minibatch steps, the rewarded choices gained probability")
+        server.PPO_CLIP, server.MINIBATCH, server.EPOCHS = 0.0, 64, 1
+    print("PPO: behavior scored as played, 2 minibatch steps (4 over 2 epochs), the rewarded choices gained probability")
     return 0
 
 

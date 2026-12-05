@@ -61,7 +61,7 @@
 # net-8 server, so every net-8 scores on the CPU); the x-graph entities net
 # trains by PPO on its server, one update per 1,620-game block (MERGE 162,
 # PPO_LR default 1e-4, PPO_CLIP default 0.2, PPO_MINIBATCH default 64 whole
-# decisions, one pass), its block-start games playing the previous block's
+# decisions, PPO_EPOCHS passes, default 1), its block-start games playing the previous block's
 # net. FIXED (a48, the default, or g115: Jack's released Archon 1 or 3,
 # its SHA256SUMS checked, rebound to this build by rebind_card_db_v1.py) is
 # both arms' fixed opponent (sources entry FIXED). Each arm runs on its own
@@ -455,7 +455,8 @@ workflow() {
         done
         if [ "$xgraph" = 1 ]; then
             local replica scoring=() ppo=()
-            [ "${A48_BASELINE:-0}" = 1 ] && ppo=(--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}")
+            [ "${A48_BASELINE:-0}" = 1 ] && ppo=(--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}" \
+                --epochs "${PPO_EPOCHS:-1}")
             for replica in xgraph $(seq -f xgraph-%g 1 $(( ${XGRAPH_REPLICAS:-1} - 1 ))); do
                 rm -f "$ROOT/$replica.sock"
                 python3 python/tools/entity_net_gpu_v1/gpu_server.py --socket "$ROOT/$replica.sock" --device cuda \
