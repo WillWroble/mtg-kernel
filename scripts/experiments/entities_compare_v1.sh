@@ -51,7 +51,9 @@
 # (entities_compare_v1.py mirror; ROOT must be that comparison's path).
 # With it, EVAL_BLOCKS="N..." evaluates those entities blocks instead of every
 # mark, and XGRAPH_TEMPERATURE=T samples the entities net at temperature T
-# (gpu_server.py --temperature; ROOT/eval-eNN-nKK-tT.json).
+# (gpu_server.py --temperature; ROOT/eval-eNN-nKK-tT.json). EVAL_OPPONENT_ARM=entities
+# plays an earlier entities checkpoint instead, its block K (ROOT/eval-eNN-eKK.json;
+# the mirror copies it too).
 #
 # A48_BASELINE=1 (with GPU=1 ENTITIES_NET=xgraph) compares each net under
 # its own algorithm against Jack's fixed opponent A48: net-8 trains on his
@@ -282,8 +284,8 @@ workflow() {
         echo "ENTITIES_NET must be entities or xgraph, not $ENTITIES_NET" >&2
         return 2
     fi
-    if [ -z "${EVAL_AGAINST:-}" ] && [ -n "${EVAL_BLOCKS:-}${XGRAPH_TEMPERATURE:-}${MIRROR_URL:-}" ]; then
-        echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE and MIRROR_URL need EVAL_AGAINST" >&2
+    if [ -z "${EVAL_AGAINST:-}" ] && [ -n "${EVAL_BLOCKS:-}${XGRAPH_TEMPERATURE:-}${MIRROR_URL:-}${EVAL_OPPONENT_ARM:-}" ]; then
+        echo "EVAL_BLOCKS, XGRAPH_TEMPERATURE, MIRROR_URL and EVAL_OPPONENT_ARM need EVAL_AGAINST" >&2
         return 2
     fi
     if [ -n "${XGRAPH_TEMPERATURE:-}" ] && [ "$xgraph" != 1 ]; then
@@ -345,7 +347,7 @@ workflow() {
     if [ -n "${MIRROR_URL:-}" ]; then
         # shellcheck disable=SC2086 # the marks are words
         python3 python/tools/entities_compare_v1.py mirror --url "$MIRROR_URL" --root "$ROOT" \
-            --blocks $marks --opponent-blocks "$EVAL_AGAINST"
+            --blocks $marks ${EVAL_OPPONENT_ARM:+"$EVAL_AGAINST"} --opponent-blocks "$EVAL_AGAINST"
     fi
     if [ "$xgraph" = 0 ] && [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
@@ -477,8 +479,10 @@ workflow() {
         local out against=()
         out=$ROOT/eval-block-$(printf %02d "$mark").json
         if [ -n "${EVAL_AGAINST:-}" ]; then
-            out=$ROOT/$(printf eval-e%02d-n%02d "$mark" "$EVAL_AGAINST")${XGRAPH_TEMPERATURE:+-t$XGRAPH_TEMPERATURE}.json
-            against=(--opponent-blocks "$EVAL_AGAINST" ${XGRAPH_TEMPERATURE:+--tag "t$XGRAPH_TEMPERATURE"})
+            out=$ROOT/$(printf eval-e%02d-%s%02d "$mark" "$([ "${EVAL_OPPONENT_ARM:-net8}" = net8 ] && echo n || echo e)" \
+                "$EVAL_AGAINST")${XGRAPH_TEMPERATURE:+-t$XGRAPH_TEMPERATURE}.json
+            against=(--opponent-blocks "$EVAL_AGAINST" --opponent-arm "${EVAL_OPPONENT_ARM:-net8}"
+                ${XGRAPH_TEMPERATURE:+--tag "t$XGRAPH_TEMPERATURE"})
         else
             run_arms python3 python/tools/entities_compare_v1.py run \
                 --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
