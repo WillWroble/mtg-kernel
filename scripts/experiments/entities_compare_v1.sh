@@ -238,7 +238,8 @@ PY
 
 # One arm of the A48 comparison on its own: at every mark, its blocks up to
 # the mark, then its checkpoint against A48 (ROOT/eval-ARM-NN-a48.json),
-# half the CPUs for that evaluation since the other arm runs alongside.
+# the CPUs shared between the arms running alongside (ARMS=net8 alone: net-8
+# on a CPU-only pod, no x-graph server).
 # The entities arm plays that panel every ENTITIES_PANEL_EVERY marks
 # (default 5); between them its blocks' own A48 training games
 # (ARM/block-NN.a48.json, --record-fixed-games) measure it.
@@ -258,7 +259,7 @@ a48_arm_loop() {
             --binary target/release/native_expanded_training_run_v1 "${learner[@]}" || return 1
         if [ "$panel" = 1 ]; then
             python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
-                --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / 2 ))" \
+                --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / $(wc -w <<< "$ARMS") ))" \
                 --binary target/release/expanded_deck_training_v1 --out "$out" "${learner[@]}" \
                 >> "$ROOT/$arm.log" 2>&1 || return 1
         fi
@@ -274,8 +275,9 @@ workflow() {
     declare -gA ARM_WORKERS ARM_ARGS
     local xgraph=0 learner=()
     if [ "${ENTITIES_NET:-entities}" = xgraph ]; then
-        if [ "${GPU:-0}" != 1 ] || [ -n "${ENTITIES_RECIPE:-}" ]; then
-            echo "ENTITIES_NET=xgraph runs with GPU=1 and without ENTITIES_RECIPE" >&2
+        # (net-8 alone needs no x-graph server: the flag only sets its games' combat.)
+        if { [ "${GPU:-0}" != 1 ] && [ "$ARMS" != net8 ]; } || [ -n "${ENTITIES_RECIPE:-}" ]; then
+            echo "ENTITIES_NET=xgraph runs with GPU=1 (or ARMS=net8) and without ENTITIES_RECIPE" >&2
             return 2
         fi
         xgraph=1
@@ -296,13 +298,13 @@ workflow() {
         echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
         return 2
     fi
-    if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] || [ "$ARMS" != "net8 entities" ] \
+    if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] || { [ "$ARMS" != "net8 entities" ] && [ "$ARMS" != net8 ]; } \
             || [ -n "${EVAL_AGAINST:-}${MERGE:-}${LR:-}" ]; }; then
-        echo "A48_BASELINE trains both arms with GPU=1 ENTITIES_NET=xgraph, without EVAL_AGAINST, MERGE or LR" >&2
+        echo "A48_BASELINE trains both arms with GPU=1 ENTITIES_NET=xgraph (or net-8 alone with ARMS=net8), without EVAL_AGAINST, MERGE or LR" >&2
         return 2
     fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
-        ENTITIES_GPU=1
+        [ "$ARMS" = net8 ] || ENTITIES_GPU=1
         # Net-8's collection takes one worker per game of its 10-game update;
         # the entities collection one thread per game of its block.
         ARM_WORKERS[net8]=10
@@ -468,11 +470,13 @@ workflow() {
         return 2
     fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
-        local net8 entities failed=0
-        a48_arm_loop net8 & net8=$!
-        a48_arm_loop entities & entities=$!
-        wait "$net8" || failed=1
-        wait "$entities" || failed=1
+        local arm pids=() failed=0
+        for arm in $ARMS; do
+            a48_arm_loop "$arm" & pids+=("$!")
+        done
+        for arm in "${pids[@]}"; do
+            wait "$arm" || failed=1
+        done
         return "$failed"
     fi
     for mark in $marks; do
