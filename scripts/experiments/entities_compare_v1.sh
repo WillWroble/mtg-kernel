@@ -71,7 +71,8 @@
 # games' win rate (ARM/block-NN.FIXED.json). Switching FIXED mid-run,
 # FIXED_FROM=N leaves the finished marks before block N unevaluated against
 # it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks,
-# against PANEL_AGAINST (another release, e.g. basilisk1) if set.
+# against PANEL_AGAINST (another release, e.g. basilisk1) if set; with
+# PANEL_AGAINST_EVERY=N, every Nth mark trained also plays PANEL_AGAINST.
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -285,6 +286,9 @@ a48_arm_loop() {
             --binary target/release/native_expanded_training_run_v1 "${learner[@]}" || return 1
         if [ "$panel" = 1 ]; then
             fixed_panel "$arm" "$mark" || return 1
+        fi
+        if [ "$arm" = entities ] && [ -n "${PANEL_AGAINST_EVERY:-}" ] && (( mark % PANEL_AGAINST_EVERY == 0 )); then
+            fixed_panel entities "$mark" "$PANEL_AGAINST" || return 1
         fi
     done
 }
