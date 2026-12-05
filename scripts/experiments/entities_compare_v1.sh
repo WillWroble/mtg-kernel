@@ -62,13 +62,15 @@
 # trains by PPO on its server, one update per 1,620-game block (MERGE 162,
 # PPO_LR default 1e-4, PPO_CLIP default 0.2, PPO_MINIBATCH default 64 whole
 # decisions, one pass), its block-start games playing the previous block's
-# net. A48 (huggingface.co/mtg-kernel/archon-1-pauper, its SHA256SUMS
-# checked, rebound to this build by rebind_card_db_v1.py) is both arms' fixed
-# opponent (sources entry a48). Each arm runs on its own (a48_arm_loop):
-# every EVAL_EVERY mark plays its checkpoint against A48
-# (ROOT/eval-ARM-NN-a48.json), the entities arm only every
-# ENTITIES_PANEL_EVERY marks, and every block records its own A48 training
-# games' win rate (ARM/block-NN.a48.json).
+# net. FIXED (a48, the default, or g115: Jack's released Archon 1 or 3,
+# its SHA256SUMS checked, rebound to this build by rebind_card_db_v1.py) is
+# both arms' fixed opponent (sources entry FIXED). Each arm runs on its own
+# (a48_arm_loop): every EVAL_EVERY mark plays its checkpoint against FIXED
+# (ROOT/eval-ARM-NN-FIXED.json), the entities arm only every
+# ENTITIES_PANEL_EVERY marks, and every block records its own FIXED training
+# games' win rate (ARM/block-NN.FIXED.json). Switching FIXED mid-run,
+# FIXED_FROM=N leaves the finished marks before block N unevaluated against
+# it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks.
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -201,20 +203,23 @@ rollback_entities() {
     echo "$(date -u) rolled the entities arm back to block $n" > "$before/rolled-back"
 }
 
-# Adds A48 to ROOT/sources.json as entry a48, once: Jack's released
+# Adds FIXED to ROOT/sources.json as its own entry, once: Jack's released
 # checkpoint (its SHA256SUMS checked, the checkpoint the one his manifests
 # pin), rebound to this build's card database.
-A48_RELEASE=https://huggingface.co/mtg-kernel/archon-1-pauper/resolve/main
-A48_CHECKPOINT=beb86b4116c6eaa8406f12eb391adde1a637e063375740ea0b9812251bcff4a4
-add_a48_source() {
-    python3 -c 'import json, sys; sys.exit("a48" in json.load(open(sys.argv[1])))' "$ROOT/sources.json" || return 0
-    local release=$ROOT/sources/a48-release file card_db
+declare -A FIXED_RELEASE=([a48]=archon-1-pauper [g115]=archon-3-pauper)
+declare -A FIXED_CHECKPOINT=([a48]=beb86b4116c6eaa8406f12eb391adde1a637e063375740ea0b9812251bcff4a4
+    [g115]=88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1)
+add_fixed_source() {
+    python3 -c 'import json, sys; sys.exit(sys.argv[2] in json.load(open(sys.argv[1])))' "$ROOT/sources.json" "$FIXED" \
+        || return 0
+    local url=https://huggingface.co/mtg-kernel/${FIXED_RELEASE[$FIXED]}/resolve/main
+    local checkpoint=${FIXED_CHECKPOINT[$FIXED]} release=$ROOT/sources/$FIXED-release file card_db
     mkdir -p "$release"
-    curl -fsSL --retry 3 "$A48_RELEASE/SHA256SUMS" -o "$release/SHA256SUMS"
-    grep -q "^$A48_CHECKPOINT  weights/$A48_CHECKPOINT.json$" "$release/SHA256SUMS"
+    curl -fsSL --retry 3 "$url/SHA256SUMS" -o "$release/SHA256SUMS"
+    grep -q "^$checkpoint  weights/$checkpoint.json$" "$release/SHA256SUMS"
     for file in $(awk '{print $2}' "$release/SHA256SUMS"); do
         mkdir -p "$release/$(dirname "$file")"
-        curl -fsSL --retry 3 "$A48_RELEASE/$file" -o "$release/$file"
+        curl -fsSL --retry 3 "$url/$file" -o "$release/$file"
     done
     (cd "$release" && sha256sum -c --quiet SHA256SUMS)
     # This build's card database: its own fresh net-8's initialization target.
@@ -225,43 +230,56 @@ print(json.load(open(play_import["initialization"]["path"]))["target"]["card_db_
 PY
 )
     python3 python/tools/rebind_card_db_v1.py rebind --release "$release/weights" --card-db-hash "$card_db" \
-        --out "$ROOT/sources/a48" > "$ROOT/sources/a48.json"
-    python3 - "$ROOT/sources.json" "$ROOT/sources/a48.json" <<'PY'
+        --out "$ROOT/sources/$FIXED" > "$ROOT/sources/$FIXED.json"
+    python3 - "$ROOT/sources.json" "$ROOT/sources/$FIXED.json" "$FIXED" <<'PY'
 import json, os, sys
 sources = json.load(open(sys.argv[1]))
-sources["a48"] = json.load(open(sys.argv[2]))
+sources[sys.argv[3]] = json.load(open(sys.argv[2]))
 with open(sys.argv[1] + ".partial", "w") as out:
     json.dump(sources, out, indent=1)
 os.replace(sys.argv[1] + ".partial", sys.argv[1])
 PY
 }
 
-# One arm of the A48 comparison on its own: at every mark, its blocks up to
-# the mark, then its checkpoint against A48 (ROOT/eval-ARM-NN-a48.json),
+# Plays ARM's block MARK against FIXED (ROOT/eval-ARM-NN-FIXED.json), once.
+fixed_panel() {
+    local arm=$1 mark=$2 out
+    out=$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")
+    [ -s "$out" ] && return 0
+    python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source "$FIXED" \
+        --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / $(wc -w <<< "$ARMS") ))" \
+        --binary target/release/expanded_deck_training_v1 --out "$out" "${learner[@]}" \
+        >> "$ROOT/$arm.log" 2>&1
+}
+
+# One arm of the fixed-opponent comparison on its own: at every mark, its blocks up to
+# the mark, then its checkpoint against FIXED (ROOT/eval-ARM-NN-FIXED.json),
 # the CPUs shared between the arms running alongside (ARMS=net8 alone: net-8
 # on a CPU-only pod, no x-graph server).
 # The entities arm plays that panel every ENTITIES_PANEL_EVERY marks
-# (default 5); between them its blocks' own A48 training games
-# (ARM/block-NN.a48.json, --record-fixed-games) measure it.
+# (default 5); between them its blocks' own FIXED training games
+# (ARM/block-NN.FIXED.json, --record-fixed-games) measure it.
 a48_arm_loop() {
-    local arm=$1 mark panel out
+    local arm=$1 mark panel
+    if [ "$arm" = entities ]; then
+        for mark in ${ENTITIES_PANEL_BLOCKS:-}; do
+            fixed_panel entities "$mark" || return 1
+        done
+    fi
     for mark in $marks; do
         panel=0
         if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then panel=1; fi
-        out=$ROOT/$(printf "eval-%s-%02d-a48.json" "$arm" "$mark")
         # A resumed run skips every finished mark at once: walking them one by
         # one costs a pass over all earlier blocks each.
-        if [ -e "$ROOT/$arm/$(printf block-%02d "$mark")/completion.json" ] && { [ "$panel" = 0 ] || [ -s "$out" ]; }; then
+        if [ -e "$ROOT/$arm/$(printf block-%02d "$mark")/completion.json" ] && { [ "$panel" = 0 ] \
+                || (( mark < ${FIXED_FROM:-1} )) || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")" ]; }; then
             continue
         fi
         ARMS=$arm run_arms python3 python/tools/entities_compare_v1.py run \
             --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" \
             --binary target/release/native_expanded_training_run_v1 "${learner[@]}" || return 1
         if [ "$panel" = 1 ]; then
-            python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source a48 \
-                --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / $(wc -w <<< "$ARMS") ))" \
-                --binary target/release/expanded_deck_training_v1 --out "$out" "${learner[@]}" \
-                >> "$ROOT/$arm.log" 2>&1 || return 1
+            fixed_panel "$arm" "$mark" || return 1
         fi
     done
 }
@@ -304,15 +322,20 @@ workflow() {
         echo "A48_BASELINE trains both arms or one (ARMS) with ENTITIES_NET=xgraph, GPU=1 unless ARMS=net8, without EVAL_AGAINST, MERGE or LR" >&2
         return 2
     fi
+    FIXED=${FIXED:-a48}
+    if [ -z "${FIXED_RELEASE[$FIXED]:-}" ]; then
+        echo "FIXED must be one of: ${!FIXED_RELEASE[*]}" >&2
+        return 2
+    fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
         [ "$ARMS" = net8 ] || ENTITIES_GPU=1
         # Net-8's collection takes one worker per game of its 10-game update;
         # the entities collection one thread per game of its block.
         ARM_WORKERS[net8]=10
         ARM_WORKERS[entities]=160
-        ARM_ARGS[net8]="--fixed-source a48 --record-fixed-games"
+        ARM_ARGS[net8]="--fixed-source $FIXED --record-fixed-games"
         ARM_ARGS[entities]="--merge 162 --learning-rate ${PPO_LR:-1e-4} --max-batch-mebibytes 16384 \
---fixed-source a48 --previous-block-opponent --record-fixed-games"
+--fixed-source $FIXED --previous-block-opponent --record-fixed-games"
     elif [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
@@ -457,7 +480,7 @@ workflow() {
                 target/release/entities_init_v1 xsources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
                 mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
             fi
-            [ "${A48_BASELINE:-0}" = 1 ] && add_a48_source
+            [ "${A48_BASELINE:-0}" = 1 ] && add_fixed_source
         else
             export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
             if [ "${GPU:-0}" = 1 ]; then
