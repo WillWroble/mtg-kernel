@@ -298,9 +298,10 @@ workflow() {
         echo "EVAL_AGAINST evaluates both arms' checkpoints; leave ARMS unset" >&2
         return 2
     fi
-    if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] || { [ "$ARMS" != "net8 entities" ] && [ "$ARMS" != net8 ]; } \
+    if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] \
+            || { [ "$ARMS" != "net8 entities" ] && [ "$ARMS" != net8 ] && [ "$ARMS" != entities ]; } \
             || [ -n "${EVAL_AGAINST:-}${MERGE:-}${LR:-}" ]; }; then
-        echo "A48_BASELINE trains both arms with GPU=1 ENTITIES_NET=xgraph (or net-8 alone with ARMS=net8), without EVAL_AGAINST, MERGE or LR" >&2
+        echo "A48_BASELINE trains both arms or one (ARMS) with ENTITIES_NET=xgraph, GPU=1 unless ARMS=net8, without EVAL_AGAINST, MERGE or LR" >&2
         return 2
     fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
@@ -349,7 +350,7 @@ workflow() {
     if [ -n "${MIRROR_URL:-}" ]; then
         # shellcheck disable=SC2086 # the marks are words
         python3 python/tools/entities_compare_v1.py mirror --url "$MIRROR_URL" --root "$ROOT" \
-            --blocks $marks ${EVAL_OPPONENT_ARM:+"$EVAL_AGAINST"} --opponent-blocks "$EVAL_AGAINST"
+            --blocks $marks $([ "${EVAL_OPPONENT_ARM:-net8}" = net8 ] && echo --opponent-blocks) "$EVAL_AGAINST"
     fi
     if [ "$xgraph" = 0 ] && [ ! -s "$ROOT/sources.json" ]; then
         target/release/entities_init_v1 sources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"

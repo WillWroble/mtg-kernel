@@ -559,7 +559,8 @@ def main(argv: list[str] | None = None) -> int:
     mirror_parser.add_argument("--url", required=True)
     mirror_parser.add_argument("--root", type=Path, required=True)
     mirror_parser.add_argument("--blocks", type=int, nargs="+", required=True)
-    mirror_parser.add_argument("--opponent-blocks", type=int, nargs="+", required=True)
+    mirror_parser.add_argument("--opponent-blocks", type=int, nargs="*", default=[],
+                               help="net-8's blocks (none: an evaluation against earlier entities blocks)")
     args = parser.parse_args(argv)
     {"run": run, "eval": evaluate, "mirror": mirror}[args.op](args)
     return 0
