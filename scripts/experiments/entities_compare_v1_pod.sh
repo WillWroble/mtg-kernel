@@ -56,6 +56,9 @@ setup() {
     if ! command -v cargo > /dev/null; then
         curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
     fi
+    # Pods share the volume's checkout, and git refuses one another pod's
+    # container sees as owned by someone else.
+    git config --global --add safe.directory "$REPO"
     if [ ! -d "$REPO/.git" ]; then
         git clone https://github.com/WillWroble/mtg-kernel "$REPO"
     fi
