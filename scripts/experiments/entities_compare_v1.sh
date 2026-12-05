@@ -70,7 +70,8 @@
 # ENTITIES_PANEL_EVERY marks, and every block records its own FIXED training
 # games' win rate (ARM/block-NN.FIXED.json). Switching FIXED mid-run,
 # FIXED_FROM=N leaves the finished marks before block N unevaluated against
-# it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks.
+# it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks,
+# against PANEL_AGAINST (another release, e.g. basilisk1) if set.
 #
 # ENTITIES_ROLLBACK=N sets the entities arm back to its block-N checkpoint
 # (0: its fresh source) once (rollback_entities): it then trains again from
@@ -196,24 +197,27 @@ rollback_entities() {
         return 1
     }
     mkdir -p "$before"
-    for item in "$ROOT"/entities/block-* "$ROOT"/eval-block-*; do
-        b=$(basename "$item" | sed -E 's/^(eval-)?block-0*([0-9]+).*/\2/')
+    for item in "$ROOT"/entities/block-* "$ROOT"/eval-block-* "$ROOT"/eval-entities-*; do
+        [ -e "$item" ] || continue
+        b=$(basename "$item" | sed -E 's/^(eval-)?(block|entities)-0*([0-9]+).*/\3/')
         [ "$b" -gt "$n" ] && mv "$item" "$before/"
     done
     echo "$(date -u) rolled the entities arm back to block $n" > "$before/rolled-back"
 }
 
-# Adds FIXED to ROOT/sources.json as its own entry, once: Jack's released
+# Adds release $1 to ROOT/sources.json as its own entry, once: Jack's released
 # checkpoint (its SHA256SUMS checked, the checkpoint the one his manifests
 # pin), rebound to this build's card database.
-declare -A FIXED_RELEASE=([a48]=archon-1-pauper [g115]=archon-3-pauper)
+declare -A FIXED_RELEASE=([a48]=archon-1-pauper [g115]=archon-3-pauper [basilisk1]=basilisk-1-pauper)
 declare -A FIXED_CHECKPOINT=([a48]=beb86b4116c6eaa8406f12eb391adde1a637e063375740ea0b9812251bcff4a4
-    [g115]=88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1)
+    [g115]=88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1
+    [basilisk1]=8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837)
 add_fixed_source() {
-    python3 -c 'import json, sys; sys.exit(sys.argv[2] in json.load(open(sys.argv[1])))' "$ROOT/sources.json" "$FIXED" \
+    local name=$1
+    python3 -c 'import json, sys; sys.exit(sys.argv[2] in json.load(open(sys.argv[1])))' "$ROOT/sources.json" "$name" \
         || return 0
-    local url=https://huggingface.co/mtg-kernel/${FIXED_RELEASE[$FIXED]}/resolve/main
-    local checkpoint=${FIXED_CHECKPOINT[$FIXED]} release=$ROOT/sources/$FIXED-release file card_db
+    local url=https://huggingface.co/mtg-kernel/${FIXED_RELEASE[$name]}/resolve/main
+    local checkpoint=${FIXED_CHECKPOINT[$name]} release=$ROOT/sources/$name-release file card_db
     mkdir -p "$release"
     curl -fsSL --retry 3 "$url/SHA256SUMS" -o "$release/SHA256SUMS"
     grep -q "^$checkpoint  weights/$checkpoint.json$" "$release/SHA256SUMS"
@@ -230,8 +234,8 @@ print(json.load(open(play_import["initialization"]["path"]))["target"]["card_db_
 PY
 )
     python3 python/tools/rebind_card_db_v1.py rebind --release "$release/weights" --card-db-hash "$card_db" \
-        --out "$ROOT/sources/$FIXED" > "$ROOT/sources/$FIXED.json"
-    python3 - "$ROOT/sources.json" "$ROOT/sources/$FIXED.json" "$FIXED" <<'PY'
+        --out "$ROOT/sources/$name" > "$ROOT/sources/$name.json"
+    python3 - "$ROOT/sources.json" "$ROOT/sources/$name.json" "$name" <<'PY'
 import json, os, sys
 sources = json.load(open(sys.argv[1]))
 sources[sys.argv[3]] = json.load(open(sys.argv[2]))
@@ -241,12 +245,13 @@ os.replace(sys.argv[1] + ".partial", sys.argv[1])
 PY
 }
 
-# Plays ARM's block MARK against FIXED (ROOT/eval-ARM-NN-FIXED.json), once.
+# Plays ARM's block MARK against release OPPONENT (default FIXED;
+# ROOT/eval-ARM-NN-OPPONENT.json), once.
 fixed_panel() {
-    local arm=$1 mark=$2 out
-    out=$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")
+    local arm=$1 mark=$2 opponent=${3:-$FIXED} out
+    out=$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$opponent")
     [ -s "$out" ] && return 0
-    python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source "$FIXED" \
+    python3 python/tools/entities_compare_v1.py eval --arm "$arm" --opponent-source "$opponent" \
         --sources "$ROOT/sources.json" --blocks "$mark" --root "$ROOT" --workers "$(( $(nproc) / $(wc -w <<< "$ARMS") ))" \
         --binary target/release/expanded_deck_training_v1 --out "$out" "${learner[@]}" \
         >> "$ROOT/$arm.log" 2>&1
@@ -263,7 +268,7 @@ a48_arm_loop() {
     local arm=$1 mark panel
     if [ "$arm" = entities ]; then
         for mark in ${ENTITIES_PANEL_BLOCKS:-}; do
-            fixed_panel entities "$mark" || return 1
+            fixed_panel entities "$mark" "${PANEL_AGAINST:-$FIXED}" || return 1
         done
     fi
     for mark in $marks; do
@@ -323,8 +328,8 @@ workflow() {
         return 2
     fi
     FIXED=${FIXED:-a48}
-    if [ -z "${FIXED_RELEASE[$FIXED]:-}" ]; then
-        echo "FIXED must be one of: ${!FIXED_RELEASE[*]}" >&2
+    if [ -z "${FIXED_RELEASE[$FIXED]:-}" ] || [ -z "${FIXED_RELEASE[${PANEL_AGAINST:-$FIXED}]:-}" ]; then
+        echo "FIXED and PANEL_AGAINST must be among: ${!FIXED_RELEASE[*]}" >&2
         return 2
     fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
@@ -480,7 +485,10 @@ workflow() {
                 target/release/entities_init_v1 xsources "$ROOT/sources" 1 > "$ROOT/sources.json.partial"
                 mv "$ROOT/sources.json.partial" "$ROOT/sources.json"
             fi
-            [ "${A48_BASELINE:-0}" = 1 ] && add_fixed_source
+            if [ "${A48_BASELINE:-0}" = 1 ]; then
+                add_fixed_source "$FIXED"
+                [ -n "${PANEL_AGAINST:-}" ] && add_fixed_source "$PANEL_AGAINST"
+            fi
         else
             export MTG_ENTITIES_SERVER="$ROOT/entities.sock"
             if [ "${GPU:-0}" = 1 ]; then
