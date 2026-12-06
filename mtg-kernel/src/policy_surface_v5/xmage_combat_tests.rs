@@ -468,7 +468,7 @@ fn xmage_attacks_ask_each_attacker_by_id_and_declare_the_same_aggregate() {
 fn legacy_combat_decisions_keep_the_inclusion_scans() {
     let (mut state, _, _) = block_state(&[1], 2);
     let mut surface = PolicySurfaceV5::new();
-    assert_eq!(surface.combat_decisions_v1(), CombatDecisionsV1::Legacy);
+    assert_eq!(surface.combat_decisions_by_player_v1(), [CombatDecisionsV1::Legacy; 2]);
     assert!(matches!(
         surface.next_decision(&mut state).unwrap(),
         PolicyDecisionV5::BlockerInclusion { .. }
