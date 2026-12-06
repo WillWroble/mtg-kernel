@@ -210,7 +210,8 @@ def server_checks(net: Net8, decisions: list, want: list, rng: np.random.Generat
 def ppo_checks(path: str, tmp: Path, header: dict, arrays: dict, want_p, want_m, want_v) -> dict:
     """PPO in one minibatch starts at ratio one, where its gradient is the GAE
     one: the update matches the Rust GAE step. In minibatches of 10 decisions
-    (25 here) it takes 3 Adam steps and records the true step count."""
+    (25 here) it takes 3 Adam steps and records the true step count; in two
+    passes of minibatches of 4, 14 (7 per pass)."""
     checks = {}
     try:
         server.PPO_CLIP, server.MINIBATCH = 0.2, 1000
@@ -229,8 +230,15 @@ def ppo_checks(path: str, tmp: Path, header: dict, arrays: dict, want_p, want_m,
         checks["PPO in minibatches of 10 takes 3 Adam steps and records the true count"] = (
             "error" not in reply and server.ADAM_STEPS.get(sha) == header["step"] + 3
             and len(reply["selected"]) == len(header["rows"]))
+        server.MINIBATCH, server.EPOCHS = 4, 2
+        out = tmp / "ppo-two-passes.bin"
+        reply = ask(path, {"op": "net8_train", **header, "out": str(out)}, arrays)
+        values = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1)[0]
+        sha = hashlib.sha256(values.tobytes()).hexdigest()
+        checks["PPO in two passes of minibatches of 4 takes 14 Adam steps"] = (
+            "error" not in reply and server.ADAM_STEPS.get(sha) == header["step"] + 14)
     finally:
-        server.PPO_CLIP, server.MINIBATCH = 0.0, 64
+        server.PPO_CLIP, server.MINIBATCH, server.EPOCHS = 0.0, 64, 1
     return checks
 
 

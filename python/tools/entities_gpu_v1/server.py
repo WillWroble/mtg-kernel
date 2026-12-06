@@ -2,7 +2,7 @@
 every collection thread, and the update's GAE loss and Adam step.
 
     python server.py --socket PATH [--device cuda] [--max-batch 256] [--wait-us 300]
-        [--stats SECONDS] [--ppo-clip CLIP [--minibatch 64] [--adam-steps PATH]]
+        [--stats SECONDS] [--ppo-clip CLIP [--minibatch 64] [--epochs 1] [--adam-steps PATH]]
 
 ``--stats`` logs the server's timings every that many seconds (a JSON line
 on stdout per window with any requests; see ``Stats``).
@@ -38,10 +38,10 @@ net-8 (``net8.py``; decisions packed as ``net8.packed`` gives them):
              held one); writes the next parameters and moments to ``out``
              (f32le, those three concatenated) and returns {policy_sum,
              value_sum, loss, selected: per row [logit, log-probability,
-             value]}. With ``--ppo-clip CLIP`` it is instead one pass of
+             value]}. With ``--ppo-clip CLIP`` it is instead ``--epochs`` passes of
              clipped-surrogate PPO (``gpu_wire_v1.ppo_terms``): every
              decision's log-probability under the sent net (the one that
-             played), then shuffled minibatches of ``--minibatch`` whole
+             played), then each pass's own shuffled minibatches of ``--minibatch`` whole
              decisions, one Adam step each. The Rust checkpoint counts one
              step per update, so the server keeps each net's true Adam step
              count (for Adam's bias correction), by its parameters' SHA-256,
@@ -327,6 +327,7 @@ def net8_score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -
 NET8_TRAIN_DECISIONS = 4096  # decisions per training forward
 PPO_CLIP = 0.0  # --ppo-clip: 0 keeps the one GAE Adam step
 MINIBATCH = 64  # --minibatch
+EPOCHS = 1  # --epochs
 ADAM_STEPS: dict[str, int] = {}  # PPO: true Adam step counts by parameters' SHA-256
 ADAM_STEPS_FILE: Path | None = None  # --adam-steps
 
@@ -391,8 +392,9 @@ def net8_step(net: Net8, opt, params: list, anchor: float) -> None:
 
 
 def net8_ppo(net: Net8, opt, arrays: dict, rows: list, coefficient: float, header: dict, device):
-    """One PPO pass (see the module doc): the mean policy and value terms over
-    the decisions, and each row's [logit, log-probability, value] as played."""
+    """EPOCHS PPO passes (see the module doc): the mean policy and value terms
+    over the decisions and passes, and each row's [logit, log-probability,
+    value] as played."""
     count, params = len(arrays["objects"]), list(net.parameters())
     selected = []
     with torch.no_grad():
@@ -406,10 +408,12 @@ def net8_ppo(net: Net8, opt, arrays: dict, rows: list, coefficient: float, heade
     starts = [k for k, r in enumerate(rows) if r["first"]] + [len(rows)]
     decision = torch.tensor([float(r["first"]) for r in rows]).cumsum(0).long() - 1
     behavior = torch.zeros(len(starts) - 1, dtype=selected.dtype).index_add(0, decision, selected[:, 1])
-    order = torch.randperm(len(behavior), generator=torch.Generator().manual_seed(header["step"])).tolist()
+    # Each pass batches its own shuffle: no minibatch spans two passes.
+    batches = [order[at:at + MINIBATCH] for e in range(EPOCHS)
+               for order in [torch.randperm(len(behavior), generator=torch.Generator().manual_seed(header["step"] + e)).tolist()]
+               for at in range(0, len(order), MINIBATCH)]
     policy = value = clipped = 0.0
-    for at in range(0, len(order), MINIBATCH):
-        picked = order[at:at + MINIBATCH]
+    for picked in batches:
         index = [k for g in picked for k in range(starts[g], starts[g + 1])]
         b = net8_batch(net8_take(arrays, index), device)
         logits, values = net.forward_batch(b)
@@ -420,8 +424,9 @@ def net8_ppo(net: Net8, opt, arrays: dict, rows: list, coefficient: float, heade
         net8_step(net, opt, params, header["anchor"])
         policy, value = policy + p_term.item() * len(picked), value + v_term.item() * len(picked)
         clipped += ((ratio - 1).abs() > PPO_CLIP).sum().item()
-    n = len(order)
-    print(f"ppo: {-(-n // MINIBATCH)} steps over {n} decisions, clip fraction {clipped / n:.4f}", flush=True)
+    n = len(behavior) * EPOCHS
+    print(f"ppo: {len(batches)} steps over {len(behavior)} decisions x {EPOCHS}, clip fraction {clipped / n:.4f}",
+          flush=True)
     return policy / n, value / n, selected
 
 
@@ -584,10 +589,13 @@ def main() -> None:
     parser.add_argument("--stats", type=float, help="log timings every this many seconds")
     parser.add_argument("--ppo-clip", type=float, default=0.0, help="net-8 updates by PPO with this clip")
     parser.add_argument("--minibatch", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=1, help="PPO passes over each update's decisions")
     parser.add_argument("--adam-steps", type=Path, help="PPO: the true Adam step counts (JSON)")
     args = parser.parse_args()
-    global PPO_CLIP, MINIBATCH, ADAM_STEPS_FILE
-    PPO_CLIP, MINIBATCH, ADAM_STEPS_FILE = args.ppo_clip, args.minibatch, args.adam_steps
+    if args.minibatch < 1 or args.epochs < 1:
+        parser.error("--minibatch and --epochs must be at least 1")
+    global PPO_CLIP, MINIBATCH, EPOCHS, ADAM_STEPS_FILE
+    PPO_CLIP, MINIBATCH, EPOCHS, ADAM_STEPS_FILE = args.ppo_clip, args.minibatch, args.epochs, args.adam_steps
     if ADAM_STEPS_FILE and ADAM_STEPS_FILE.exists():
         ADAM_STEPS.update(json.loads(ADAM_STEPS_FILE.read_text()))
     serve(args.socket, args.device, args.max_batch, args.wait_us / 1e6, args.stats)
