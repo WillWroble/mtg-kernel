@@ -144,22 +144,45 @@ class SeatTrajectoriesTests(unittest.TestCase):
 
 
 class XGraphModeTests(unittest.TestCase):
-    """--learner xgraph: the x-graph source for the entities arm, XMage combat in every game of both arms."""
+    """--learner xgraph: the x-graph source for the entities arm; each seat is
+    asked combat in its net's style, XMage for the x-graph net, legacy for
+    net-8 and its family (the fixed opponent)."""
 
-    def configs(self, combat):
+    def configs(self, xgraph_entities):
         decks = Path(compare.__file__).resolve().parents[2] / "data" / "runtime_decks_v1.json"
-        return [compare.block_config({"id": arm}, {"id": "net8"}, 1, decks, 1, Path("/tmp/native"), 16,
-                                     combat=combat) for arm in ("net8", "entities")]
+        return {arm: compare.block_config({"id": arm}, {"id": "a48"}, 1, decks, 1, Path("/tmp/native"), 16,
+                                          xgraph=xgraph_entities and arm == "entities", fixed_id="a48",
+                                          previous={"id": "previous"})
+                for arm in ("net8", "entities")}
 
-    def test_every_episode_of_both_arms_plays_xmage_combat(self):
-        for config in self.configs(compare.combat_decisions("xgraph")):
-            episodes = [e for it in config["iterations"] for e in it["episodes"]]
-            self.assertTrue(episodes)
-            self.assertTrue(all(e["episode"]["combat_decisions"] == "xmage" for e in episodes))
+    def episodes(self, config):
+        return [e["episode"] for it in config["iterations"] for e in it["episodes"]]
+
+    def test_net8_is_always_asked_legacy_combat(self):
+        for xgraph in (True, False):
+            self.assertFalse(any("combat_decisions" in e for e in self.episodes(self.configs(xgraph)["net8"])))
+
+    def test_entities_seats_are_xmage_and_the_fixed_opponent_legacy(self):
+        config = self.configs(True)["entities"]
+        entries = [e for it in config["iterations"] for e in it["episodes"]]
+        fixed = [e["episode"] for e in entries if e["opponent"] == {"kind": "fixed", "id": "a48"}]
+        others = [e["episode"] for e in entries if e["opponent"] != {"kind": "fixed", "id": "a48"}]
+        self.assertTrue(fixed and others)
+        for e in fixed:
+            want = ["legacy", "legacy"]
+            want[e["learner_seat"]] = "xmage"
+            self.assertEqual(e["combat_decisions"], want)
+        self.assertTrue(all(e["combat_decisions"] == "xmage" for e in others))
 
     def test_the_default_comparison_keeps_its_configs(self):
-        for config in self.configs(compare.combat_decisions("entities")):
-            self.assertFalse(any("combat_decisions" in e["episode"] for it in config["iterations"] for e in it["episodes"]))
+        for config in self.configs(False).values():
+            self.assertFalse(any("combat_decisions" in e for e in self.episodes(config)))
+
+    def test_seat_combat(self):
+        self.assertIsNone(compare.seat_combat((False, False), 0))
+        self.assertEqual(compare.seat_combat((True, True), 1), "xmage")
+        self.assertEqual(compare.seat_combat((True, False), 1), ["legacy", "xmage"])
+        self.assertEqual(compare.seat_combat((False, True), 1), ["xmage", "legacy"])
 
     def test_sources(self):
         self.assertEqual(compare.source_key("entities", "xgraph"), "xgraph")

@@ -50,6 +50,35 @@ pub enum CombatDecisionsV1 {
     Xmage,
 }
 
+/// An episode's combat question style: one for both players (serialized as
+/// its name, as before), or one per player by `PlayerId` index (a pair of
+/// names), so each policy is asked combat in the style it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EpisodeCombatDecisionsV1 {
+    Both(CombatDecisionsV1),
+    ByPlayer([CombatDecisionsV1; 2]),
+}
+
+impl Default for EpisodeCombatDecisionsV1 {
+    fn default() -> Self {
+        Self::Both(CombatDecisionsV1::Legacy)
+    }
+}
+
+impl EpisodeCombatDecisionsV1 {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn by_player(self) -> [CombatDecisionsV1; 2] {
+        match self {
+            Self::Both(mode) => [mode; 2],
+            Self::ByPlayer(modes) => modes,
+        }
+    }
+}
+
 impl CombatDecisionsV1 {
     pub fn is_legacy(&self) -> bool {
         *self == Self::Legacy
@@ -942,7 +971,8 @@ pub struct PolicySurfaceV5 {
     hunter_order_enabled_v45: bool,
     hunter_order_v45: Option<hunter_order_v45::TriggerOrderV45>,
     limited_appendix_v1: LimitedAppendixV1,
-    combat_decisions_v1: CombatDecisionsV1,
+    /// How each player (by `PlayerId` index) is asked its combat declarations.
+    combat_decisions_v1: [CombatDecisionsV1; 2],
     /// W1 producer (lead ruling 7 (a)): where each presented decision fell
     /// in the committed stream, as (seat, event-history length, observation
     /// journal length), oldest first. A seat's marks bound the batches its
@@ -1584,7 +1614,7 @@ impl PolicySurfaceV5 {
             hunter_order_enabled_v45: false,
             hunter_order_v45: None,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
-            combat_decisions_v1: CombatDecisionsV1::Legacy,
+            combat_decisions_v1: [CombatDecisionsV1::Legacy; 2],
             infoset_marks_v1: Default::default(),
         }
     }
@@ -1599,7 +1629,7 @@ impl PolicySurfaceV5 {
             hunter_order_enabled_v45: false,
             hunter_order_v45: None,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
-            combat_decisions_v1: CombatDecisionsV1::Legacy,
+            combat_decisions_v1: [CombatDecisionsV1::Legacy; 2],
             infoset_marks_v1: Default::default(),
         }
     }
@@ -1612,20 +1642,33 @@ impl PolicySurfaceV5 {
         self.limited_appendix_v1
     }
 
-    /// Selects how combat declarations are asked. Refused while a combat
-    /// scan is in progress, so a scan never changes style midway.
+    /// Selects how combat declarations are asked, for both players. Refused
+    /// while a combat scan is in progress, so a scan never changes style
+    /// midway.
     pub(crate) fn set_combat_decisions_v1(
         &mut self,
         mode: CombatDecisionsV1,
     ) -> Result<(), String> {
-        if self.scan.is_some() && mode != self.combat_decisions_v1 {
+        self.set_combat_decisions_by_player_v1([mode; 2])
+    }
+
+    /// Selects each player's combat question style (by `PlayerId` index): a
+    /// declaration is asked in the style of the player who answers it (the
+    /// attacker's controller for attacks, the defender for blocks), so a
+    /// player whose policy reads legacy questions gets them whatever its
+    /// opponent's style. The engine's declarations are the same either way.
+    pub(crate) fn set_combat_decisions_by_player_v1(
+        &mut self,
+        modes: [CombatDecisionsV1; 2],
+    ) -> Result<(), String> {
+        if self.scan.is_some() && modes != self.combat_decisions_v1 {
             return Err("combat decision style cannot change during a combat scan".into());
         }
-        self.combat_decisions_v1 = mode;
+        self.combat_decisions_v1 = modes;
         Ok(())
     }
 
-    pub(crate) fn combat_decisions_v1(&self) -> CombatDecisionsV1 {
+    pub(crate) fn combat_decisions_by_player_v1(&self) -> [CombatDecisionsV1; 2] {
         self.combat_decisions_v1
     }
 
@@ -1903,13 +1946,13 @@ impl PolicySurfaceV5 {
         let surfaced = self
             .inner
             .next_decision_with_stack_cap(state, max_stack_objects);
-        let xmage = self.combat_decisions_v1 == CombatDecisionsV1::Xmage;
+        let xmage = |player: PlayerId| self.combat_decisions_v1[player.index()] == CombatDecisionsV1::Xmage;
         match surfaced {
             SurfaceDecision::Decision(Decision::DeclareAttackers { player, eligible })
                 if !eligible.is_empty() =>
             {
                 let binding = scan_binding(state, &self.inner, binding_mode)?;
-                self.scan = Some(if xmage {
+                self.scan = Some(if xmage(player) {
                     let mut ordered_candidates = eligible.clone();
                     ordered_candidates.sort_unstable();
                     CombatScanV5::AttackerTargets {
@@ -1937,7 +1980,7 @@ impl PolicySurfaceV5 {
             } if !legal_blockers.is_empty() => {
                 let player = state.objects.get(attacker).controller.opponent();
                 let binding = scan_binding(state, &self.inner, binding_mode)?;
-                self.scan = Some(if xmage {
+                self.scan = Some(if xmage(player) {
                     // The whole reshape, asked blocker by blocker: H2 has
                     // just presented its first attacker, and the rest wait in
                     // `remaining` with their legal blockers.

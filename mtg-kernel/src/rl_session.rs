@@ -5757,7 +5757,7 @@ impl FastActorSessionV1 {
             .expect("a fresh session surface accepts any priority-window rules");
         // The combat decision style is session configuration too.
         surface
-            .set_combat_decisions_v1(template.surface.combat_decisions_v1())
+            .set_combat_decisions_by_player_v1(template.surface.combat_decisions_by_player_v1())
             .expect("a fresh session surface has no combat scan");
         // The decision marks (lead ruling 7 (a)) carry over when the state
         // continues the template's committed stream (a fixture's edited
@@ -8727,6 +8727,16 @@ impl FastActorSessionV1 {
         mode: crate::policy_surface_v5::CombatDecisionsV1,
     ) -> Result<(), String> {
         self.surface.set_combat_decisions_v1(mode)
+    }
+
+    /// Per player (by `PlayerId` index): each declaration is asked in the
+    /// style of the player answering it (`set_combat_decisions_by_player_v1`
+    /// on the surface).
+    pub fn set_combat_decisions_by_player_v1(
+        &mut self,
+        modes: [crate::policy_surface_v5::CombatDecisionsV1; 2],
+    ) -> Result<(), String> {
+        self.surface.set_combat_decisions_by_player_v1(modes)
     }
 
     /// Audit-only copy of the current canonical semantic action order.

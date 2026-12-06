@@ -31,9 +31,10 @@ CLI:
   ARM/block-NN.KEY.json before its games are pruned.)
   (``--learner xgraph``: the entities arm is the x-graph learner, MageZero's
   entity net on XMage graphs, source ``xgraph`` of ``entities_init_v1
-  xsources``, and every episode of both arms and of the evaluation plays
-  XMage combat, ``"combat_decisions": "xmage"``; give it to both arms and
-  to ``eval``.)
+  xsources``, and every seat the x-graph net plays is asked combat in
+  XMage's style, every seat net-8 or its family (A48, g115, Basilisk 1)
+  plays in the legacy style it reads (``seat_combat``); give it to both
+  arms and to ``eval``.)
   (``--merge`` makes every M consecutive updates of a block one update of
   10*M games; ``--learning-rate`` replaces the baseline's; the preparation
   workers, trajectory bound and prepared tensor bound go to the native
@@ -92,15 +93,26 @@ def source_key(arm: str, learner: str) -> str:
     return "xgraph" if arm == "entities" and learner == "xgraph" else arm
 
 
-def combat_decisions(learner: str) -> str | None:
-    """XMage combat for every game of an x-graph comparison, else the legacy order (no field)."""
-    return "xmage" if learner == "xgraph" else None
+def seat_combat(xgraph: tuple[bool, bool], learner_seat: int) -> str | list[str] | None:
+    """An episode's ``combat_decisions``: each seat asked combat in the style
+    its net reads, XMage for the x-graph net, legacy for net-8 and its
+    family. ``xgraph``: whether the (learner, opponent) is the x-graph net.
+    None (no field) when both seats are legacy, one name when both agree,
+    else the pair by seat."""
+    modes = ["legacy", "legacy"]
+    for seat, plays in ((learner_seat, xgraph[0]), (1 - learner_seat, xgraph[1])):
+        if plays:
+            modes[seat] = "xmage"
+    return None if modes == ["legacy"] * 2 else modes[0] if modes[0] == modes[1] else modes
 
 
-def set_combat(episodes: list[dict], combat: str | None) -> None:
-    if combat is not None:
-        for episode in episodes:
-            episode["combat_decisions"] = combat
+def set_combat(episodes: list[dict], learner_xgraph: bool, opponent_xgraph: list[bool]) -> None:
+    """``opponent_xgraph``: per episode, whether the x-graph net plays its other seat."""
+    for episode, opponent in zip(episodes, opponent_xgraph, strict=True):
+        if learner_xgraph or opponent:
+            combat = seat_combat((learner_xgraph, opponent), episode["learner_seat"])
+            if combat is not None:
+                episode["combat_decisions"] = combat
 
 
 def merge_iterations(config: dict, merge: int) -> None:
@@ -114,9 +126,11 @@ def merge_iterations(config: dict, merge: int) -> None:
 def block_config(source: dict, fixed: dict, block: int, decks_path: Path, workers: int, native: Path,
                  merge: int = 1, learning_rate: float | None = None, preparation_workers: int = 1,
                  max_batch_mebibytes: int | None = None, max_prepared_mebibytes: int | None = None,
-                 combat: str | None = None, fixed_id: str = FIXED_ID, previous: dict | None = None) -> dict:
+                 xgraph: bool = False, fixed_id: str = FIXED_ID, previous: dict | None = None) -> dict:
     """``previous``: the source the baseline's block-start (``initial``) games
-    play instead, as a second fixed opponent (PREVIOUS_ID)."""
+    play instead, as a second fixed opponent (PREVIOUS_ID). ``xgraph``: the
+    learner is the x-graph net, as is every opponent but the fixed one
+    (net-8's family), for each seat's combat style."""
     config = ndb.block_config({
         "run": RUN, "block": block, "runtime_decks": str(decks_path), "initial_source": source,
         "fixed_opponent": fixed, "update_backend": {"kind": "cpu"}, "collection_workers": workers,
@@ -138,7 +152,9 @@ def block_config(source: dict, fixed: dict, block: int, decks_path: Path, worker
                 episode["opponent"]["id"] = fixed_id
             elif kind == "initial" and previous is not None:
                 episode["opponent"] = {"kind": "fixed", "id": PREVIOUS_ID}
-        set_combat([entry["episode"] for entry in iteration["episodes"]], combat)
+        entries = iteration["episodes"]
+        set_combat([entry["episode"] for entry in entries], xgraph,
+                   [xgraph and entry["opponent"] != {"kind": "fixed", "id": fixed_id} for entry in entries])
     return config
 
 
@@ -248,7 +264,8 @@ def run(args: argparse.Namespace) -> None:
             # build of another commit or tree).
             config = block_config(source, fixed, block, decks, args.workers, native, args.merge,
                                   args.learning_rate, args.preparation_workers, args.max_batch_mebibytes,
-                                  args.max_prepared_mebibytes, combat_decisions(args.learner), fixed_id,
+                                  args.max_prepared_mebibytes, args.arm == "entities" and args.learner == "xgraph",
+                                  fixed_id,
                                   previous if args.previous_block_opponent else None)
             old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
             if old is not None and old != config:
@@ -284,7 +301,7 @@ def win_rate(scores: list[float]) -> dict:
 
 
 def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, root: Path, workers: int,
-                      binary: Path, combat: str | None = None) -> list[dict]:
+                      binary: Path, xgraph: tuple[bool, bool] = (False, False)) -> list[dict]:
     """One seat's panel games, collected unless a complete collection of
     exactly its panel, by this learner against this opponent, exists. An
     interrupted collection, one of another checkpoint pair, or one whose
@@ -295,7 +312,7 @@ def seat_trajectories(seat: int, learner: dict, opponent: dict, decks: list, roo
     and receipt are retired: a full game is megabytes and a panel has 1,944."""
     out = root / f"seat-{seat}"
     config = ndb.panel_config("h2h", learner, opponent, decks, str(out), workers, learner_seat=seat)
-    set_combat(config["episodes"], combat)
+    set_combat(config["episodes"], xgraph[0], [xgraph[1]] * len(config["episodes"]))
     expected = sorted(episode["id"] for episode in config["episodes"])
     scored_path, receipt_path = out / "scored.json", out / "collection.json"
     if scored_path.exists():
@@ -457,7 +474,9 @@ def evaluate(args: argparse.Namespace) -> None:
     entropy = {side: [[0.0] * len(ENTROPY_TEMPERATURES), 0] for side in ("learner", "opponent")}
     for seat in (0, 1):  # a collection held at most 1,024 episodes when panels were split by seat
         for trajectory in seat_trajectories(seat, learner, opponent, decks, root, args.workers, args.binary,
-                                            combat_decisions(args.learner)):
+                                            (args.arm == "entities" and args.learner == "xgraph",
+                                             args.opponent_source is None and args.opponent_arm == "entities"
+                                             and args.learner == "xgraph")):
             terminal, episode = trajectory["terminal"], trajectory["episode"]
             reward = terminal["terminal_reward"][episode["learner_seat"]]
             score = 1.0 if reward > 0 else 0.0 if reward < 0 else 0.5

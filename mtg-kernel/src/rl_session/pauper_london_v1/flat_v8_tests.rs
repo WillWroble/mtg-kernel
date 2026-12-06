@@ -398,6 +398,66 @@ fn w4_hidden_capture_equals_scoring_for_v4_and_v8() {
     assert!(v7.diagnostic_last_hidden_v1(None).is_err());
 }
 
+/// Combat style by player (`set_combat_decisions_by_player_v1`): P0 is asked
+/// XMage's questions and P1 the legacy ones, each when it answers (attacks
+/// by the attacker's controller, blocks by the defender), so a net-8 seat
+/// keeps its legacy questions beside an XMage seat; net-8 scores both and
+/// the games end without a fail-closed halt.
+#[test]
+fn combat_style_by_player_asks_each_seat_its_own_questions() {
+    use crate::policy_surface_v5::{CombatDecisionsV1, PolicyDecisionV5};
+    let mut v8 = v8_policy();
+    let mut chooser = v8_policy();
+    chooser.reset_sampling_v1([SEED, SEED + 1]);
+    let (mut xmage, mut legacy) = ([0; 2], [0; 2]);
+    for (starting, decks) in [
+        (PlayerId::P0, ["Elves", "Affinity"]),
+        (PlayerId::P1, ["Rally", "Elves"]),
+        (PlayerId::P0, ["Affinity", "Faeries"]),
+        (PlayerId::P1, ["Elves", "Rally"]),
+    ] {
+        let mut session = session_v1(false, starting, decks);
+        session
+            .set_combat_decisions_by_player_v1([CombatDecisionsV1::Xmage, CombatDecisionsV1::Legacy])
+            .unwrap();
+        for _ in 0..4000 {
+            let FastActorResponseV1::Decision(d) = session.current_response() else {
+                break;
+            };
+            score_v8(&mut v8, &session);
+            match &session.current.as_ref().unwrap().origin_decision {
+                PolicyDecisionV5::AttackerTarget { player, .. } => {
+                    assert_eq!(*player, PlayerId::P0, "XMage attack asked of the legacy seat");
+                    xmage[0] += 1;
+                }
+                PolicyDecisionV5::BlockerTarget { player, .. } => {
+                    assert_eq!(*player, PlayerId::P0, "XMage block asked of the legacy seat");
+                    xmage[1] += 1;
+                }
+                PolicyDecisionV5::AttackerInclusion { player, .. } => {
+                    assert_eq!(*player, PlayerId::P1, "legacy attack asked of the XMage seat");
+                    legacy[0] += 1;
+                }
+                PolicyDecisionV5::BlockerInclusion { player, .. } => {
+                    assert_eq!(*player, PlayerId::P1, "legacy block asked of the XMage seat");
+                    legacy[1] += 1;
+                }
+                _ => {}
+            }
+            let selected = chooser.select_with_training_tensor_v4(&session).unwrap().0;
+            session.step(d.episode_id, d.step, selected).unwrap();
+        }
+        let FastActorResponseV1::Terminal(terminal) = session.current_response() else {
+            panic!("game did not end");
+        };
+        assert!(!terminal.terminal_reason.contains("fail_closed"), "{}", terminal.terminal_reason);
+    }
+    assert!(
+        xmage.iter().all(|&n| n > 0) && legacy.iter().all(|&n| n > 0),
+        "every style of every declaration was asked: xmage {xmage:?}, legacy {legacy:?}"
+    );
+}
+
 /// XMage combat (`CombatDecisionsV1::Xmage`) on real games: net-8 (FlatV8)
 /// scores every attack and block decision at its unchanged widths, every
 /// option of one decision is a distinct row (features with its references),

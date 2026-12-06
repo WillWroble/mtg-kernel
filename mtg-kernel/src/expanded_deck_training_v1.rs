@@ -1759,13 +1759,15 @@ pub struct ExpandedEpisodeV1 {
     pub runtime_rules: Option<EpisodeRuntimeRulesV1>,
     /// How the policy is asked combat declarations: `"xmage"` asks attacks
     /// attacker by attacker and blocks blocker by blocker
-    /// (`CombatDecisionsV1`). Absent means `legacy`, which is never
+    /// (`CombatDecisionsV1`); a pair (by physical seat) asks each seat in its
+    /// own style, so a seat whose net reads legacy questions gets them
+    /// (`EpisodeCombatDecisionsV1`). Absent means `legacy`, which is never
     /// serialized, so every existing episode keeps its bytes and behavior.
     #[serde(
         default,
-        skip_serializing_if = "crate::policy_surface_v5::CombatDecisionsV1::is_legacy"
+        skip_serializing_if = "crate::policy_surface_v5::EpisodeCombatDecisionsV1::is_legacy"
     )]
-    pub combat_decisions: crate::policy_surface_v5::CombatDecisionsV1,
+    pub combat_decisions: crate::policy_surface_v5::EpisodeCombatDecisionsV1,
     /// Some starts the episode from a fixed starting history instead of a
     /// fresh game (spy-reset-pilot-v1). None keeps every prior serialized
     /// byte.
@@ -3888,7 +3890,7 @@ fn episode_session_v1(
     if let Some(rules) = episode.runtime_rules {
         session.set_runtime_rules_v1(rules.rules())?;
     }
-    session.set_combat_decisions_v1(episode.combat_decisions)?;
+    session.set_combat_decisions_by_player_v1(episode.combat_decisions.by_player())?;
     session.set_max_stack_objects(episode.max_stack_objects);
     Ok(session)
 }
