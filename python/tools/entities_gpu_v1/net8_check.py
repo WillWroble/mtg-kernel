@@ -211,10 +211,15 @@ def ppo_checks(path: str, tmp: Path, header: dict, arrays: dict, want_p, want_m,
     """PPO in one minibatch starts at ratio one, where its gradient is the GAE
     one: the update matches the Rust GAE step. In minibatches of 10 decisions
     (25 here) it takes 3 Adam steps and records the true step count; in two
-    passes of minibatches of 4, 14 (7 per pass)."""
+    passes of minibatches of 4, 14 (7 per pass). Moments sent without their
+    recorded count are refused."""
     checks = {}
     try:
         server.PPO_CLIP, server.MINIBATCH = 0.2, 1000
+        sha = hashlib.sha256(np.ascontiguousarray(arrays["values"], "<f4").tobytes()).hexdigest()
+        reply = ask(path, {"op": "net8_train", **header, "out": str(tmp / "ppo-unknown.bin")}, arrays)
+        checks["PPO refuses moments without their recorded Adam count"] = "error" in reply
+        server.ADAM_STEPS[sha] = header["step"]
         out = tmp / "ppo-one.bin"
         reply = ask(path, {"op": "net8_train", **header, "out": str(out)}, arrays)
         got = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1)

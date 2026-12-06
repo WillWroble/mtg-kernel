@@ -460,13 +460,15 @@ workflow() {
             }
             names+=(net8)
         fi
-        local net8_ppo=()
+        local net8_ppo=() server_args
         [ "${NET8_PPO:-0}" = 1 ] && net8_ppo=(--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}" --epochs "${PPO_EPOCHS:-1}" \
             --adam-steps "$ROOT/net8-adam-steps.json")
         for name in "${names[@]}"; do
             rm -f "$ROOT/$name.sock"
+            server_args=()
+            [ "$name" = net8 ] && server_args=("${net8_ppo[@]}")
             python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/$name.sock" --stats 300 \
-                $([ "$name" = net8 ] && echo "${net8_ppo[@]}") > "$ROOT/$name-server.log" 2>&1 &
+                "${server_args[@]}" > "$ROOT/$name-server.log" 2>&1 &
             servers="$servers $!"
         done
         if [ "$xgraph" = 1 ]; then

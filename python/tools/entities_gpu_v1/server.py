@@ -353,9 +353,13 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
     count, coefficient = len(arrays["objects"]), header["value_coefficient"]
     if PPO_CLIP:
         sha = hashlib.sha256(np.ascontiguousarray(arrays["values"], "<f4").tobytes()).hexdigest()
+        # A PPO net's moments come with its true Adam count, never the native
+        # update count (many Adam steps per update): a missing one is refused.
+        if header["step"] and sha not in ADAM_STEPS:
+            raise ValueError(f"no Adam step count for net {sha[:12]} in --adam-steps; refusing to guess it")
         for p in params:
             if p in opt.state:
-                opt.state[p]["step"] = torch.tensor(float(ADAM_STEPS.get(sha, header["step"])))
+                opt.state[p]["step"] = torch.tensor(float(ADAM_STEPS.get(sha, 0)))
         policy, value, selected = net8_ppo(net, opt, arrays, rows, coefficient, header, device)
         return net8_write(net, opt, params, header, policy, value, coefficient, selected)
     policy = value = 0.0
