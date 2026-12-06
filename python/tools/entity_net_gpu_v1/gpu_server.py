@@ -308,11 +308,12 @@ def ppo_steps(held: Held, states: list[dict], rows: list[dict], behavior: torch.
     by the held step), MINIBATCH whole decisions per Adam step: the mean policy
     and value terms over the decisions and passes."""
     starts = [k for k, r in enumerate(rows) if r["first"]] + [len(rows)]
-    order = [k for e in range(EPOCHS) for k in
-             torch.randperm(len(behavior), generator=torch.Generator().manual_seed(held.step + e)).tolist()]
+    # Each pass batches its own shuffle: no minibatch spans two passes.
+    batches = [order[at:at + MINIBATCH] for e in range(EPOCHS)
+               for order in [torch.randperm(len(behavior), generator=torch.Generator().manual_seed(held.step + e)).tolist()]
+               for at in range(0, len(order), MINIBATCH)]
     policy_term = value_term = clipped = 0.0
-    for at in range(0, len(order), MINIBATCH):
-        picked = order[at:at + MINIBATCH]
+    for picked in batches:
         index = [k for g in picked for k in range(starts[g], starts[g + 1])]
         logits, ranges, values = outputs(held.net, [states[k] for k in index])
         policy, value, ratio = ppo_terms(logits.float(), values.float(), ranges, [rows[k] for k in index],
@@ -324,8 +325,8 @@ def ppo_steps(held: Held, states: list[dict], rows: list[dict], behavior: torch.
         policy_term += policy.item() * len(picked)
         value_term += value.item() * len(picked)
         clipped += ((ratio - 1).abs() > PPO_CLIP).sum().item()
-    n = len(order)
-    print(f"ppo: {-(-n // MINIBATCH)} steps over {n // EPOCHS} decisions x {EPOCHS}, clip fraction {clipped / n:.4f}",
+    n = len(behavior) * EPOCHS
+    print(f"ppo: {len(batches)} steps over {len(behavior)} decisions x {EPOCHS}, clip fraction {clipped / n:.4f}",
           flush=True)
     return policy_term / n, value_term / n
 
@@ -390,6 +391,8 @@ def main() -> None:
     parser.add_argument("--minibatch", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=1)
     args = parser.parse_args()
+    if args.epochs < 1 or args.minibatch < 1:
+        parser.error("--epochs and --minibatch must be at least 1")
     global LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH, EPOCHS
     LOGIT_CAP, TEMPERATURE, PPO_CLIP, MINIBATCH, EPOCHS = (args.logit_cap, args.temperature, args.ppo_clip,
                                                            args.minibatch, args.epochs)

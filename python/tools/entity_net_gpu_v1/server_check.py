@@ -148,8 +148,16 @@ def main() -> int:
         ppo = server.score_batch(model, {"state": reply["state"]}, packed(states), 256)
         for lo, hi, k in ((0, 2, 1), (5, 7, 1)):
             assert probability(ppo["logits"], lo, hi, k) > probability(first["logits"], lo, hi, k)
-        # two passes take twice the steps
-        server.EPOCHS = 2
+        # two passes take twice the steps; each pass batches separately, so
+        # minibatches of 4 over 2 decisions take one step per pass (2), where
+        # one batching of both passes would take one step in all
+        server.EPOCHS, server.MINIBATCH = 2, 4
+        model = server.Model(args.device)
+        model.load(fresh, (tmp / "c0").read_bytes())
+        reply = server.train(model, {"state": fresh, "out": str(tmp / "p3"), "lr": 1e-2, "value_coefficient": 0.5,
+                                     "batch": len(joint), "rows": ppo_rows}, packed(states))
+        assert model.get(reply["state"]).step == 2
+        server.MINIBATCH = 1
         model = server.Model(args.device)
         model.load(fresh, (tmp / "c0").read_bytes())
         reply = server.train(model, {"state": fresh, "out": str(tmp / "p2"), "lr": 1e-2, "value_coefficient": 0.5,

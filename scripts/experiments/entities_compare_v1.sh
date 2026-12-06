@@ -281,8 +281,11 @@ a48_arm_loop() {
         if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then panel=1; fi
         # A resumed run skips every finished mark at once: walking them one by
         # one costs a pass over all earlier blocks each.
+        # A second opponent due at this mark keeps it from being skipped.
         if [ -e "$ROOT/$arm/$(printf block-%02d "$mark")/completion.json" ] && { [ "$panel" = 0 ] \
-                || (( mark < ${FIXED_FROM:-1} )) || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")" ]; }; then
+                || (( mark < ${FIXED_FROM:-1} )) || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")" ]; } \
+                && { [ "$arm" != entities ] || [ -z "${PANEL_AGAINST_EVERY:-}" ] || (( mark % PANEL_AGAINST_EVERY )) \
+                     || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$PANEL_AGAINST")" ]; }; then
             continue
         fi
         ARMS=$arm run_arms python3 python/tools/entities_compare_v1.py run \
