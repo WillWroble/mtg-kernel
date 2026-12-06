@@ -205,3 +205,13 @@ cap was my fix to my port, not part of your net.
 2. **Choose decisions with no XMage head:** each option is an ABILITY node, scored by the priority head (§3).
 3. **Per-turn counters:** exact life gained, life lost and tokens created this turn are added to the kernel's state.
    They change no rules.
+
+## Changes after the encoder audit (2026-12-06)
+
+Will asked that neither net miss information the other gets. Three changes depart from a strict port:
+
+- **Combat style by seat.** The x-graph seat is asked XMage's combat questions; a net-8-family seat (net-8, A48, g115, Basilisk 1) the legacy ones it reads, in the same game (`CombatDecisionsV1` per player, `policy_surface_v5.rs`; `seat_combat` in `entities_compare_v1.py`). Under XMage blocks net-8's pairing input saw no earlier blocker's choice.
+- **Trigger order.** The net still chooses the order (§3 had XMage take the first trigger), and each order option now links to its triggers' source objects by position (`TriggerOrder@k` edges); before, every order option looked alike.
+- **What the decider knows.** The opponent's revealed hand cards get a `Revealed` leaf and a `revealed` pointer from their player, which MageZero's hand hiding keeps; known library cards (either player's) a `library` pointer and a `LibraryPosition` leaf, as net-8's observation has them.
+
+And one port bug: an effect choice's decision text (target and yes/no purposes) was the purpose's full `Debug` text, whose object ids, fingerprints and paths made it new in every game. It is now the purpose's kind plus stable fields (the scry stage, the cards left to put back, the amount to pay).

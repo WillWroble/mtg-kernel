@@ -334,8 +334,10 @@ workflow() {
     fi
     if [ "${A48_BASELINE:-0}" = 1 ] && { [ "$xgraph" != 1 ] \
             || { [ "$ARMS" != "net8 entities" ] && [ "$ARMS" != net8 ] && [ "$ARMS" != entities ]; } \
-            || [ -n "${EVAL_AGAINST:-}${MERGE:-}${LR:-}" ]; }; then
-        echo "A48_BASELINE trains both arms or one (ARMS) with ENTITIES_NET=xgraph, GPU=1 unless ARMS=net8, without EVAL_AGAINST, MERGE or LR" >&2
+            || [ -n "${EVAL_AGAINST:-}${MERGE:-}${LR:-}${XGRAPH_TEMPERATURE:-}" ]; }; then
+        # XGRAPH_TEMPERATURE scales the x-graph's sampled logits, so in a
+        # training run it would play games the PPO update does not assume.
+        echo "A48_BASELINE trains both arms or one (ARMS) with ENTITIES_NET=xgraph, GPU=1 unless ARMS=net8, without EVAL_AGAINST, MERGE, LR or XGRAPH_TEMPERATURE" >&2
         return 2
     fi
     FIXED=${FIXED:-a48}

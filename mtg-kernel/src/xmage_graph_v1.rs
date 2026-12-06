@@ -831,7 +831,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
                 .and_then(|p| p.choice.as_ref())
             {
                 Some(crate::effect::PendingEffectChoice::SelectTargets { purpose, .. }) => {
-                    format!("{purpose:?}")
+                    target_purpose_text(purpose)
                 }
                 _ => "target".into(),
             };
@@ -886,7 +886,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
         Decision::ChooseSpellCopyRetarget { copy, .. } => use_("ChooseNewTargets", *copy),
         Decision::ChooseEffectBoolean {
             source, purpose, ..
-        } => use_(&format!("{purpose:?}"), *source),
+        } => use_(&boolean_purpose_text(purpose), *source),
         Decision::ChooseOptionalCost { .. } => info(T::ChooseUse, "OptionalCost".into(), None, ""),
         Decision::ChooseCastMode { spell, .. } => choice("CastMode", Some(*spell)),
         Decision::ChooseSpellMode { spell, .. } => choice("SpellMode", Some(*spell)),
@@ -2287,6 +2287,30 @@ impl<'a> Enc<'a> {
             );
             self.process_card_in_zone(c, Zone::Hand, object_key(c));
         }
+        // What the decider knows beyond XMage's view, as net-8's observation
+        // has it: the opponent's revealed hand cards (a `revealed` pointer
+        // from their player, which hide_opponent_hand keeps, and a
+        // `Revealed` leaf), and either player's known library cards (a
+        // `library` pointer and their position from the top).
+        if p != self.decider {
+            for entry in s.known_hand_cards(self.decider, p) {
+                let c = entry.object;
+                if ps.hand.contains(&c) && s.objects.get(c).zone_change_count == entry.zone_change_count {
+                    self.g.node(NodeType::Card, &card_name(s, c), object_key(c), k, "revealed");
+                    self.g.feature("Revealed", object_key(c));
+                }
+            }
+        }
+        for entry in s.known_library_cards(self.decider, p) {
+            let c = entry.object;
+            if ps.library.get(entry.position as usize) == Some(&c)
+                && s.objects.get(c).zone_change_count == entry.zone_change_count
+            {
+                self.g.node(NodeType::Card, &card_name(s, c), object_key(c), k, "library");
+                self.process_card_in_zone(c, Zone::Library, object_key(c));
+                self.g.numeric("LibraryPosition", entry.position as i32, object_key(c));
+            }
+        }
 
         let cz = zone_key("CommandZoneId", p);
         self.g.node(NodeType::Zone, "CommandZone", cz, k, "NONE");
@@ -2475,6 +2499,9 @@ enum CandidateKey {
 enum OptionLeaf {
     Plain(String),
     Numeric(&'static str, i32),
+    /// An edge from the option to an object's node (which trigger an order
+    /// puts where: without it every order option looks alike).
+    Points(ObjectId, String),
 }
 
 fn target_cand(t: Target) -> CandKey {
@@ -2599,6 +2626,38 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
     }
 }
 
+/// A value's `Debug` variant name: the text before its fields, so a leaf
+/// built from it is the same in every game (the fields hold object ids, zone
+/// change counts, fingerprints and paths, which would make every leaf new).
+fn variant_name(value: &impl std::fmt::Debug) -> String {
+    let debug = format!("{value:?}");
+    let end = debug.find([' ', '{', '(']).unwrap_or(debug.len());
+    debug[..end].to_string()
+}
+
+/// What an effect's target choice is for: its kind, plus the stable fields
+/// that say which step of it this is.
+fn target_purpose_text(purpose: &crate::effect::EffectTargetSelectionPurpose) -> String {
+    use crate::effect::EffectTargetSelectionPurpose as P;
+    match purpose {
+        P::ScryLibrary { stage, .. } => format!("ScryLibrary:{}", variant_name(stage)),
+        P::PutHandCardOnLibraryTop { remaining, .. } => format!("PutHandCardOnLibraryTop:{remaining}"),
+        other => variant_name(other),
+    }
+}
+
+/// What an effect's yes/no choice is for: its kind, plus the amount to pay
+/// when it is a counter-unless-paid.
+fn boolean_purpose_text(purpose: &crate::effect::EffectBooleanChoicePurpose) -> String {
+    use crate::effect::EffectBooleanChoicePurpose as P;
+    match purpose {
+        P::CounterUnlessPaysGeneric { generic, .. } | P::CounterTargetUnlessPaysGeneric { generic, .. } => {
+            format!("{}:{generic}", variant_name(purpose))
+        }
+        other => variant_name(other),
+    }
+}
+
 /// An option of a choice with no XMage head (spec §7.2): its kind and value.
 fn option_leaves(state: &GameState, semantic: &ActionSemanticV1) -> Vec<OptionLeaf> {
     use ActionSemanticV1 as S;
@@ -2689,8 +2748,17 @@ fn option_leaves(state: &GameState, semantic: &ActionSemanticV1) -> Vec<OptionLe
         S::ChooseMeddlingMageNameV1 { option_text, .. } => {
             vec![Plain("CardName".into()), Plain(option_text.clone())]
         }
-        S::OrderTriggers { order, .. } => {
-            vec![Plain("TriggerOrder".into()), Plain(format!("{order:?}"))]
+        S::OrderTriggers {
+            order,
+            pending_sources,
+            ..
+        } => {
+            let mut leaves = vec![Plain("TriggerOrder".into()), Plain(format!("{order:?}"))];
+            leaves.extend(order.iter().enumerate().filter_map(|(position, &k)| {
+                let source = pending_sources.get(k)?;
+                Some(OptionLeaf::Points(ObjectId(source.arena_id), format!("TriggerOrder@{position}")))
+            }));
+            leaves
         }
         S::DeclareAttackers { attackers, .. } => vec![
             Plain("Attackers".into()),
@@ -2860,6 +2928,7 @@ pub(crate) fn encode_decision_v1(
                     match leaf {
                         OptionLeaf::Plain(s) => enc.g.feature(s, k),
                         OptionLeaf::Numeric(n, v) => enc.g.numeric(n, *v, k),
+                        OptionLeaf::Points(o, edge) => enc.process_target(TargetKey::Object(*o), actor, k, edge),
                     }
                 }
                 CandidateKey::Node(k)
@@ -3215,6 +3284,26 @@ mod original_v1;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An effect purpose's leaf is its kind plus stable fields: the same for
+    /// two scries that differ only in the objects and fingerprints involved.
+    #[test]
+    fn purpose_leaves_leave_out_object_ids_and_fingerprints() {
+        use crate::effect::{EffectBooleanChoicePurpose as B, EffectTargetSelectionPurpose as P, ScrySelectionStage};
+        let scry = |fingerprint: u64, len: u32| P::ScryLibrary {
+            player: PlayerId::P0,
+            requested_count: 2,
+            original_library_len: len,
+            original_prefix: Vec::new(),
+            stage: ScrySelectionStage::ChooseBottomSubset,
+            stage_fingerprint: fingerprint,
+            canonical_path: vec![len as u16],
+        };
+        assert_eq!(target_purpose_text(&scry(1, 40)), "ScryLibrary:ChooseBottomSubset");
+        assert_eq!(target_purpose_text(&scry(1, 40)), target_purpose_text(&scry(99, 33)));
+        assert_eq!(variant_name(&B::ShuffleLibrary { player: PlayerId::P1 }), "ShuffleLibrary");
+        assert_eq!(variant_name(&ScrySelectionStage::ChooseBottomSubset), "ChooseBottomSubset");
+    }
 
     /// `vocab.feature_id` (magezero `graph-encoder-test` at `ee6876b`) on
     /// these strings: empty, under, exactly and over eight bytes, multi-byte.
