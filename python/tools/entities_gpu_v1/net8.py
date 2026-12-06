@@ -94,18 +94,25 @@ def pack(decisions: list[dict], device) -> Batch:
 
 def select(arrays: dict, lo: int, hi: int) -> dict:
     """Decisions [lo, hi) of packed ``arrays``, packed alone."""
+    return take(arrays, range(lo, hi))
+
+
+def take(arrays: dict, index) -> dict:
+    """Decisions ``index`` of packed ``arrays``, in that order, packed alone."""
+    index = list(index)
     n = {k: np.asarray(arrays[k], np.int64) for k in COUNTS}
     ends = {k: np.concatenate([[0], np.cumsum(v)]) for k, v in n.items()}
-    span = lambda k, w=1: slice(int(ends[k][lo]) * w, int(ends[k][hi]) * w)
-    part = {"state": arrays["state"][lo * 219:hi * 219]}
+    gather = lambda a, bounds, w: np.concatenate(
+        [a[0:0]] + [a[int(bounds[k]) * w:int(bounds[k + 1]) * w] for k in index])
+    part = {"state": gather(arrays["state"], np.arange(len(n["objects"]) + 1), 219)}
     for key, count, width in (("object_features", "objects", 98), ("object_card_ids", "objects", 1),
                               ("object_groups", "objects", 1), ("edge_features", "edges", 41),
                               ("edge_source_indices", "edges", 1), ("edge_target_indices", "edges", 1),
                               ("action_features", "actions", 195), ("action_ref_features", "refs", 25),
                               ("action_ref_action_indices", "refs", 1), ("action_ref_node_indices", "refs", 1)):
-        part[key] = arrays[key][span(count, width)]
+        part[key] = gather(arrays[key], ends[count], width)
     for k in COUNTS:
-        part[k] = n[k][lo:hi]
+        part[k] = n[k][index]
     return part
 
 

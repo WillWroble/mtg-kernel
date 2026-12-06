@@ -155,13 +155,15 @@ def server_checks(net: Net8, decisions: list, want: list, rng: np.random.Generat
         checks["packed scores (forwards of 16) match the per-decision forward"] = all(
             np.allclose(reply["logits"][lo:hi], w[0].numpy(), atol=1e-4) and abs(reply["values"][k] - float(w[1])) < 1e-4
             for k, ((lo, hi), w) in enumerate(zip(b.ranges, want)))
-        # Rows: 40 decisions in 25 groups (some groups have two substeps).
+        # Rows: 40 decisions in 25 groups (some groups have two substeps,
+        # which share their group's advantage and target, as Rust sends them).
         rows, group = [], -1
         for k, d in enumerate(decisions):
             first = k % 3 != 2
-            group += first
+            if first:
+                group, advantage, target = group + 1, float(rng.normal()), float(rng.normal())
             rows.append({"group": group, "first": first, "selected": int(rng.integers(0, len(d["action_features"]))),
-                         "advantage": float(rng.normal()), "value_target": float(rng.normal())})
+                         "advantage": advantage, "value_target": target})
         groups, lr, c, step = group + 1, 1e-3, 0.5, 3
         params = list(net.parameters())
         m = [torch.from_numpy(rng.normal(scale=1e-3, size=p.shape).astype(np.float32)) for p in params]
@@ -195,8 +197,40 @@ def server_checks(net: Net8, decisions: list, want: list, rng: np.random.Generat
         checks["reported loss terms are the update's sums"] = (
             "error" not in trained and len(trained["selected"]) == len(rows)
             and abs(trained["loss"] - (trained["policy_sum"] + c * trained["value_sum"]) / groups) < 1e-5)
+        checks.update(ppo_checks(path, Path(tmp), {"lr": lr, "value_coefficient": c, "step": step, "groups": groups,
+                                                   "rows": rows, "anchor": anchor},
+                                 {"values": flat, "first_moments": torch.cat([x.reshape(-1) for x in m]).numpy(),
+                                  "second_moments": torch.cat([x.reshape(-1) for x in v]).numpy(), **arrays},
+                                 flat_of(want_p), flat_of(want_m), flat_of(want_v)))
         checks.update(first_step_checks(path, Path(tmp), rng))
         checks.update(eviction_checks(path, decisions))
+    return checks
+
+
+def ppo_checks(path: str, tmp: Path, header: dict, arrays: dict, want_p, want_m, want_v) -> dict:
+    """PPO in one minibatch starts at ratio one, where its gradient is the GAE
+    one: the update matches the Rust GAE step. In minibatches of 10 decisions
+    (25 here) it takes 3 Adam steps and records the true step count."""
+    checks = {}
+    try:
+        server.PPO_CLIP, server.MINIBATCH = 0.2, 1000
+        out = tmp / "ppo-one.bin"
+        reply = ask(path, {"op": "net8_train", **header, "out": str(out)}, arrays)
+        got = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1)
+        moved = float(np.abs(got[0] - arrays["values"]).max())
+        checks["PPO in one minibatch matches the GAE step"] = (
+            "error" not in reply and float(np.abs(got[0] - want_p).max()) < 1e-5 * max(1.0, moved / 1e-3)
+            and np.allclose(got[1], want_m, rtol=1e-3, atol=1e-7) and np.allclose(got[2], want_v, rtol=1e-3, atol=1e-10))
+        server.MINIBATCH = 10
+        out = tmp / "ppo-three.bin"
+        reply = ask(path, {"op": "net8_train", **header, "out": str(out)}, arrays)
+        values = np.frombuffer(out.read_bytes(), "<f4").reshape(3, -1)[0]
+        sha = hashlib.sha256(values.tobytes()).hexdigest()
+        checks["PPO in minibatches of 10 takes 3 Adam steps and records the true count"] = (
+            "error" not in reply and server.ADAM_STEPS.get(sha) == header["step"] + 3
+            and len(reply["selected"]) == len(header["rows"]))
+    finally:
+        server.PPO_CLIP, server.MINIBATCH = 0.0, 64
     return checks
 
 

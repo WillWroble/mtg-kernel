@@ -2,7 +2,7 @@
 every collection thread, and the update's GAE loss and Adam step.
 
     python server.py --socket PATH [--device cuda] [--max-batch 256] [--wait-us 300]
-        [--stats SECONDS]
+        [--stats SECONDS] [--ppo-clip CLIP [--minibatch 64] [--adam-steps PATH]]
 
 ``--stats`` logs the server's timings every that many seconds (a JSON line
 on stdout per window with any requests; see ``Stats``).
@@ -38,12 +38,20 @@ net-8 (``net8.py``; decisions packed as ``net8.packed`` gives them):
              held one); writes the next parameters and moments to ``out``
              (f32le, those three concatenated) and returns {policy_sum,
              value_sum, loss, selected: per row [logit, log-probability,
-             value]}.
+             value]}. With ``--ppo-clip CLIP`` it is instead one pass of
+             clipped-surrogate PPO (``gpu_wire_v1.ppo_terms``): every
+             decision's log-probability under the sent net (the one that
+             played), then shuffled minibatches of ``--minibatch`` whole
+             decisions, one Adam step each. The Rust checkpoint counts one
+             step per update, so the server keeps each net's true Adam step
+             count (for Adam's bias correction), by its parameters' SHA-256,
+             in ``--adam-steps`` (JSON), starting from the request's ``step``.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import queue
 import socketserver
 import struct
@@ -58,10 +66,12 @@ import torch
 from model import LEAF, Config, EntitiesNet, gae_loss, plan
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gpu_wire_v1 import STATS, gae_terms, recv_exact, recv_message, send_json  # noqa: E402,F401
+from gpu_wire_v1 import (STATS, gae_terms, ppo_terms, recv_exact, recv_message,  # noqa: E402,F401
+                         selected_terms, send_json)
 from net8 import Net8
 from net8 import batch as net8_batch
 from net8 import select as net8_select
+from net8 import take as net8_take
 
 MAGIC = b"MTGENT1\0"
 CONFIG_FIELDS = ("d_model", "heads", "ffn", "passes", "global_layers", "head_hidden", "leaf_vocab",
@@ -315,6 +325,10 @@ def net8_score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -
 
 
 NET8_TRAIN_DECISIONS = 4096  # decisions per training forward
+PPO_CLIP = 0.0  # --ppo-clip: 0 keeps the one GAE Adam step
+MINIBATCH = 64  # --minibatch
+ADAM_STEPS: dict[str, int] = {}  # PPO: true Adam step counts by parameters' SHA-256
+ADAM_STEPS_FILE: Path | None = None  # --adam-steps
 
 
 def net8_train(model: Model, header: dict, arrays: dict) -> dict:
@@ -336,6 +350,13 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
             opt.state[p] = {"step": torch.tensor(float(header["step"])), "exp_avg": moments[0], "exp_avg_sq": moments[1]}
             offset += n
     count, coefficient = len(arrays["objects"]), header["value_coefficient"]
+    if PPO_CLIP:
+        sha = hashlib.sha256(np.ascontiguousarray(arrays["values"], "<f4").tobytes()).hexdigest()
+        for p in params:
+            if p in opt.state:
+                opt.state[p]["step"] = torch.tensor(float(ADAM_STEPS.get(sha, header["step"])))
+        policy, value, selected = net8_ppo(net, opt, arrays, rows, coefficient, header, device)
+        return net8_write(net, opt, params, header, policy, value, coefficient, selected)
     policy = value = 0.0
     selected = []
     opt.zero_grad(set_to_none=True)
@@ -351,10 +372,14 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
         selected.append(chosen.cpu())
         STATS.add("train_plan", t1 - t0)
         STATS.add("train_backward", time.perf_counter() - t1)
-    t0 = time.perf_counter()
-    # The Rust Adam is dense: a parameter with no gradient this step (an
-    # encoder no decision in the batch used, the anchored bias) still has its
-    # moments decayed, and created on the first step.
+    net8_step(net, opt, params, header["anchor"])
+    return net8_write(net, opt, params, header, policy, value, coefficient, torch.cat(selected))
+
+
+def net8_step(net: Net8, opt, params: list, anchor: float) -> None:
+    """One Adam step. The Rust Adam is dense: a parameter with no gradient
+    this step (an encoder no decision in the batch used, the anchored bias)
+    still has its moments decayed, and created on the first step."""
     for p in params:
         if p.grad is None:
             p.grad = torch.zeros_like(p)
@@ -362,7 +387,50 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
     bias.grad.zero_()
     opt.step()
     with torch.no_grad():
-        bias.fill_(header["anchor"])
+        bias.fill_(anchor)
+
+
+def net8_ppo(net: Net8, opt, arrays: dict, rows: list, coefficient: float, header: dict, device):
+    """One PPO pass (see the module doc): the mean policy and value terms over
+    the decisions, and each row's [logit, log-probability, value] as played."""
+    count, params = len(arrays["objects"]), list(net.parameters())
+    selected = []
+    with torch.no_grad():
+        for lo in range(0, count, NET8_TRAIN_DECISIONS):
+            hi = min(lo + NET8_TRAIN_DECISIONS, count)
+            b = net8_batch(net8_select(arrays, lo, hi), device)
+            logits, values = net.forward_batch(b)
+            logit, log_probability = selected_terms(logits, b.ranges, rows[lo:hi])
+            selected.append(torch.stack([logit, log_probability, values], 1).cpu())
+    selected = torch.cat(selected)
+    starts = [k for k, r in enumerate(rows) if r["first"]] + [len(rows)]
+    decision = torch.tensor([float(r["first"]) for r in rows]).cumsum(0).long() - 1
+    behavior = torch.zeros(len(starts) - 1, dtype=selected.dtype).index_add(0, decision, selected[:, 1])
+    order = torch.randperm(len(behavior), generator=torch.Generator().manual_seed(header["step"])).tolist()
+    policy = value = clipped = 0.0
+    for at in range(0, len(order), MINIBATCH):
+        picked = order[at:at + MINIBATCH]
+        index = [k for g in picked for k in range(starts[g], starts[g + 1])]
+        b = net8_batch(net8_take(arrays, index), device)
+        logits, values = net.forward_batch(b)
+        p_term, v_term, ratio = ppo_terms(logits, values, b.ranges, [rows[k] for k in index],
+                                          behavior[picked].to(device), PPO_CLIP)
+        opt.zero_grad(set_to_none=True)
+        (p_term + coefficient * v_term).backward()
+        net8_step(net, opt, params, header["anchor"])
+        policy, value = policy + p_term.item() * len(picked), value + v_term.item() * len(picked)
+        clipped += ((ratio - 1).abs() > PPO_CLIP).sum().item()
+    n = len(order)
+    print(f"ppo: {-(-n // MINIBATCH)} steps over {n} decisions, clip fraction {clipped / n:.4f}", flush=True)
+    return policy / n, value / n, selected
+
+
+def net8_write(net: Net8, opt, params: list, header: dict, policy: float, value: float, coefficient: float,
+               selected: torch.Tensor) -> dict:
+    """Writes the next parameters and moments to ``header["out"]`` (the
+    anchored bias's moments zero) and, with PPO, records the true Adam step."""
+    t0 = time.perf_counter()
+    bias, groups = net.scorer[2].bias, header["groups"]
     state = [opt.state[p] for p in params]
     opt.state[bias]["exp_avg"].zero_()
     opt.state[bias]["exp_avg_sq"].zero_()
@@ -373,9 +441,14 @@ def net8_train(model: Model, header: dict, arrays: dict) -> dict:
         torch.cat([s["exp_avg"].reshape(-1) for s in state]).cpu().numpy(),
         torch.cat([s["exp_avg_sq"].reshape(-1) for s in state]).cpu().numpy())))
     partial.replace(out)
+    if PPO_CLIP:
+        ADAM_STEPS[hashlib.sha256(net.flat().cpu().numpy().astype("<f4").tobytes()).hexdigest()] = int(state[0]["step"])
+        if ADAM_STEPS_FILE:
+            ADAM_STEPS_FILE.with_suffix(".partial").write_text(json.dumps(ADAM_STEPS))
+            ADAM_STEPS_FILE.with_suffix(".partial").replace(ADAM_STEPS_FILE)
     STATS.add("train_step_write", time.perf_counter() - t0)
     return {"policy_sum": policy * groups, "value_sum": value * groups, "loss": policy + coefficient * value,
-            "selected": torch.cat(selected).tolist()}
+            "selected": selected.tolist()}
 
 
 def train(model: Model, header: dict, arrays: dict) -> dict:
@@ -509,7 +582,14 @@ def main() -> None:
     parser.add_argument("--max-batch", type=int, default=256)
     parser.add_argument("--wait-us", type=int, default=300)
     parser.add_argument("--stats", type=float, help="log timings every this many seconds")
+    parser.add_argument("--ppo-clip", type=float, default=0.0, help="net-8 updates by PPO with this clip")
+    parser.add_argument("--minibatch", type=int, default=64)
+    parser.add_argument("--adam-steps", type=Path, help="PPO: the true Adam step counts (JSON)")
     args = parser.parse_args()
+    global PPO_CLIP, MINIBATCH, ADAM_STEPS_FILE
+    PPO_CLIP, MINIBATCH, ADAM_STEPS_FILE = args.ppo_clip, args.minibatch, args.adam_steps
+    if ADAM_STEPS_FILE and ADAM_STEPS_FILE.exists():
+        ADAM_STEPS.update(json.loads(ADAM_STEPS_FILE.read_text()))
     serve(args.socket, args.device, args.max_batch, args.wait_us / 1e6, args.stats)
 
 

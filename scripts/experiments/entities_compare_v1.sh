@@ -71,6 +71,10 @@
 # games' win rate (ARM/block-NN.FIXED.json). Switching FIXED mid-run,
 # FIXED_FROM=N leaves the finished marks before block N unevaluated against
 # it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks,
+# (NET8_PPO=1 with ARMS=net8 GPU=1: net-8 trains as the entities arm does, by
+# PPO on the GPU server, one update per block, the previous block's net as
+# its 50% opponent; the server keeps the true Adam step counts in
+# ROOT/net8-adam-steps.json.)
 # against PANEL_AGAINST (another release, e.g. basilisk1) if set; with
 # PANEL_AGAINST_EVERY=N, every Nth mark trained also plays PANEL_AGAINST.
 #
@@ -337,7 +341,7 @@ workflow() {
         return 2
     fi
     if [ "${A48_BASELINE:-0}" = 1 ]; then
-        [ "$ARMS" = net8 ] || ENTITIES_GPU=1
+        { [ "$ARMS" = net8 ] && [ "${NET8_PPO:-0}" != 1 ]; } || ENTITIES_GPU=1
         # Net-8's collection takes one worker per game of its 10-game update;
         # the entities collection one thread per game of its block.
         ARM_WORKERS[net8]=10
@@ -345,6 +349,10 @@ workflow() {
         ARM_ARGS[net8]="--fixed-source $FIXED --record-fixed-games"
         ARM_ARGS[entities]="--merge 162 --learning-rate ${PPO_LR:-1e-4} --max-batch-mebibytes 16384 \
 --fixed-source $FIXED --previous-block-opponent --record-fixed-games"
+        if [ "${NET8_PPO:-0}" = 1 ]; then
+            ARM_WORKERS[net8]=160
+            ARM_ARGS[net8]=${ARM_ARGS[entities]}
+        fi
     elif [ "${GPU:-0}" = 1 ]; then
         local merge=${MERGE:-16} lr=${LR:-4e-4} arm
         ENTITIES_GPU=1
@@ -440,17 +448,20 @@ workflow() {
                 return 1
             }
         fi
-        if [ "${GPU:-0}" = 1 ] && [ "${A48_BASELINE:-0}" != 1 ]; then
+        if [ "${GPU:-0}" = 1 ] && { [ "${A48_BASELINE:-0}" != 1 ] || [ "${NET8_PPO:-0}" = 1 ]; }; then
             python3 python/tools/entities_gpu_v1/net8_check.py --device cuda > "$ROOT/net8_check.log" 2>&1 || {
                 echo "the net-8 GPU check failed; see $ROOT/net8_check.log" >&2
                 return 1
             }
             names+=(net8)
         fi
+        local net8_ppo=()
+        [ "${NET8_PPO:-0}" = 1 ] && net8_ppo=(--ppo-clip "${PPO_CLIP:-0.2}" --minibatch "${PPO_MINIBATCH:-64}" \
+            --adam-steps "$ROOT/net8-adam-steps.json")
         for name in "${names[@]}"; do
             rm -f "$ROOT/$name.sock"
             python3 python/tools/entities_gpu_v1/server.py --socket "$ROOT/$name.sock" --stats 300 \
-                > "$ROOT/$name-server.log" 2>&1 &
+                $([ "$name" = net8 ] && echo "${net8_ppo[@]}") > "$ROOT/$name-server.log" 2>&1 &
             servers="$servers $!"
         done
         if [ "$xgraph" = 1 ]; then
@@ -482,7 +493,7 @@ workflow() {
         done
         if [ "$xgraph" = 1 ]; then
             export MTG_XGRAPH_SERVER="$ROOT/xgraph.sock"
-            [ "${A48_BASELINE:-0}" = 1 ] || export MTG_NET8_SERVER="$ROOT/net8.sock"
+            { [ "${A48_BASELINE:-0}" = 1 ] && [ "${NET8_PPO:-0}" != 1 ]; } || export MTG_NET8_SERVER="$ROOT/net8.sock"
             MTG_XGRAPH_SCORE_SERVERS=$(IFS=,; echo "${scoring[*]}")
             export MTG_XGRAPH_SCORE_SERVERS
             # The sources once, the x-graph container made by its server.
