@@ -670,7 +670,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
                 .and_then(|p| p.choice.as_ref())
             {
                 Some(crate::effect::PendingEffectChoice::SelectTargets { purpose, .. }) => {
-                    format!("{purpose:?}")
+                    super::target_purpose_text(purpose)
                 }
                 _ => "target".into(),
             };
@@ -725,7 +725,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
         Decision::ChooseSpellCopyRetarget { copy, .. } => use_("ChooseNewTargets", *copy),
         Decision::ChooseEffectBoolean {
             source, purpose, ..
-        } => use_(&format!("{purpose:?}"), *source),
+        } => use_(&super::boolean_purpose_text(purpose), *source),
         Decision::ChooseOptionalCost { .. } => info(T::ChooseUse, "OptionalCost".into(), None, ""),
         Decision::ChooseCastMode { spell, .. } => choice("CastMode", Some(*spell)),
         Decision::ChooseSpellMode { spell, .. } => choice("SpellMode", Some(*spell)),
@@ -1898,6 +1898,25 @@ impl<'a> Enc<'a> {
             );
             self.process_card_in_zone(c, Zone::Hand, object_key(c));
         }
+        if p != self.decider {
+            for entry in s.known_hand_cards(self.decider, p) {
+                let c = entry.object;
+                if ps.hand.contains(&c) && s.objects.get(c).zone_change_count == entry.zone_change_count {
+                    self.g.node(NodeType::Card, &card_name(s, c), object_key(c), k, "revealed");
+                    self.g.feature("Revealed", object_key(c));
+                }
+            }
+        }
+        for entry in s.known_library_cards(self.decider, p) {
+            let c = entry.object;
+            if ps.library.get(entry.position as usize) == Some(&c)
+                && s.objects.get(c).zone_change_count == entry.zone_change_count
+            {
+                self.g.node(NodeType::Card, &card_name(s, c), object_key(c), k, "library");
+                self.process_card_in_zone(c, Zone::Library, object_key(c));
+                self.g.numeric("LibraryPosition", entry.position as i32, object_key(c));
+            }
+        }
 
         let cz = zone_key("CommandZoneId", p);
         self.g.node(NodeType::Zone, "CommandZone", cz, k, "NONE");
@@ -2091,6 +2110,7 @@ enum CandidateKey {
 enum OptionLeaf {
     Plain(String),
     Numeric(&'static str, i32),
+    Points(ObjectId, String),
 }
 
 fn target_cand(t: Target) -> CandKey {
@@ -2305,8 +2325,17 @@ fn option_leaves(state: &GameState, semantic: &ActionSemanticV1) -> Vec<OptionLe
         S::ChooseMeddlingMageNameV1 { option_text, .. } => {
             vec![Plain("CardName".into()), Plain(option_text.clone())]
         }
-        S::OrderTriggers { order, .. } => {
-            vec![Plain("TriggerOrder".into()), Plain(format!("{order:?}"))]
+        S::OrderTriggers {
+            order,
+            pending_sources,
+            ..
+        } => {
+            let mut leaves = vec![Plain("TriggerOrder".into()), Plain(format!("{order:?}"))];
+            leaves.extend(order.iter().enumerate().filter_map(|(position, &k)| {
+                let source = pending_sources.get(k)?;
+                Some(OptionLeaf::Points(ObjectId(source.arena_id), format!("TriggerOrder@{position}")))
+            }));
+            leaves
         }
         S::DeclareAttackers { attackers, .. } => vec![
             Plain("Attackers".into()),
@@ -2476,6 +2505,7 @@ pub(crate) fn encode_decision_v1(
                     match leaf {
                         OptionLeaf::Plain(s) => enc.g.feature(s, k),
                         OptionLeaf::Numeric(n, v) => enc.g.numeric(n, *v, k),
+                        OptionLeaf::Points(o, edge) => enc.process_target(TargetKey::Object(*o), actor, k, edge),
                     }
                 }
                 CandidateKey::Node(k)
