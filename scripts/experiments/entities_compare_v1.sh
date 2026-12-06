@@ -66,8 +66,8 @@
 # its SHA256SUMS checked, rebound to this build by rebind_card_db_v1.py) is
 # both arms' fixed opponent (sources entry FIXED). Each arm runs on its own
 # (a48_arm_loop): every EVAL_EVERY mark plays its checkpoint against FIXED
-# (ROOT/eval-ARM-NN-FIXED.json), the entities arm only every
-# ENTITIES_PANEL_EVERY marks, and every block records its own FIXED training
+# (ROOT/eval-ARM-NN-FIXED.json), either arm only every PANEL_EVERY
+# marks (default 5), and every block records its own FIXED training
 # games' win rate (ARM/block-NN.FIXED.json). Switching FIXED mid-run,
 # FIXED_FROM=N leaves the finished marks before block N unevaluated against
 # it, and ENTITIES_PANEL_BLOCKS="N..." first evaluates those entities blocks,
@@ -266,8 +266,8 @@ fixed_panel() {
 # the mark, then its checkpoint against FIXED (ROOT/eval-ARM-NN-FIXED.json),
 # the CPUs shared between the arms running alongside (ARMS=net8 alone: net-8
 # on a CPU-only pod, no x-graph server).
-# The entities arm plays that panel every ENTITIES_PANEL_EVERY marks
-# (default 5); between them its blocks' own FIXED training games
+# Each arm plays that panel every PANEL_EVERY marks (default 5), and
+# PANEL_AGAINST every PANEL_AGAINST_EVERY; between them its blocks' own FIXED training games
 # (ARM/block-NN.FIXED.json, --record-fixed-games) measure it.
 a48_arm_loop() {
     local arm=$1 mark panel
@@ -278,13 +278,13 @@ a48_arm_loop() {
     fi
     for mark in $marks; do
         panel=0
-        if [ "$arm" = net8 ] || (( mark % ${ENTITIES_PANEL_EVERY:-5} == 0 )); then panel=1; fi
+        if (( mark % ${PANEL_EVERY:-5} == 0 )); then panel=1; fi
         # A resumed run skips every finished mark at once: walking them one by
         # one costs a pass over all earlier blocks each.
         # A second opponent due at this mark keeps it from being skipped.
         if [ -e "$ROOT/$arm/$(printf block-%02d "$mark")/completion.json" ] && { [ "$panel" = 0 ] \
                 || (( mark < ${FIXED_FROM:-1} )) || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$FIXED")" ]; } \
-                && { [ "$arm" != entities ] || [ -z "${PANEL_AGAINST_EVERY:-}" ] || (( mark % PANEL_AGAINST_EVERY )) \
+                && { [ -z "${PANEL_AGAINST_EVERY:-}" ] || (( mark % PANEL_AGAINST_EVERY )) \
                      || [ -s "$ROOT/$(printf "eval-%s-%02d-%s.json" "$arm" "$mark" "$PANEL_AGAINST")" ]; }; then
             continue
         fi
@@ -294,8 +294,8 @@ a48_arm_loop() {
         if [ "$panel" = 1 ]; then
             fixed_panel "$arm" "$mark" || return 1
         fi
-        if [ "$arm" = entities ] && [ -n "${PANEL_AGAINST_EVERY:-}" ] && (( mark % PANEL_AGAINST_EVERY == 0 )); then
-            fixed_panel entities "$mark" "$PANEL_AGAINST" || return 1
+        if [ -n "${PANEL_AGAINST_EVERY:-}" ] && (( mark % PANEL_AGAINST_EVERY == 0 )); then
+            fixed_panel "$arm" "$mark" "$PANEL_AGAINST" || return 1
         fi
     done
 }
