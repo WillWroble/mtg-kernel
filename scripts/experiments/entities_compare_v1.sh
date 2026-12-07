@@ -213,10 +213,12 @@ rollback_entities() {
 # Adds release $1 to ROOT/sources.json as its own entry, once: Jack's released
 # checkpoint (its SHA256SUMS checked, the checkpoint the one his manifests
 # pin), rebound to this build's card database.
-declare -A FIXED_RELEASE=([a48]=archon-1-pauper [g115]=archon-3-pauper [basilisk1]=basilisk-1-pauper)
+declare -A FIXED_RELEASE=([a48]=archon-1-pauper [g115]=archon-3-pauper [basilisk1]=basilisk-1-pauper
+    [basilisk2]=basilisk-2-pauper)
 declare -A FIXED_CHECKPOINT=([a48]=beb86b4116c6eaa8406f12eb391adde1a637e063375740ea0b9812251bcff4a4
     [g115]=88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1
-    [basilisk1]=8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837)
+    [basilisk1]=8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837
+    [basilisk2]=a4d9838498dfd9e9be9a2ff166fd3efe40b16787a49d2093518764fb0d6344ab)
 add_fixed_source() {
     local name=$1
     python3 -c 'import json, sys; sys.exit(sys.argv[2] in json.load(open(sys.argv[1])))' "$ROOT/sources.json" "$name" \
