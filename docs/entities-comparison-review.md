@@ -573,3 +573,10 @@ Source inspection confirms both previous fixes. A resumed PPO update with a nonz
 ## Follow-up review through `dcd96bc98547627e80d85a2ee7bc80638c9dcbfb`
 
 No new findings. The launcher maps `basilisk2` to `basilisk-2-pauper`. I verified that the published manifest lists the pinned weights file and independently hashed the downloaded file. Its SHA-256 matched the launcher pin. Bash syntax passed. This change only adds release metadata, so it leaves the open panel cadence finding unaffected. [Launcher mapping](https://github.com/WillWroble/mtg-kernel/blob/dcd96bc985/scripts/experiments/entities_compare_v1.sh#L216-L222) · [Release manifest](https://huggingface.co/mtg-kernel/basilisk-2-pauper/resolve/main/SHA256SUMS)
+
+## Follow-up review through `c8b924f0b337030f81894d908c3125064df5f0ba`
+
+- **Two scoring failures in one second overwrite the first diagnostic.** I called the new dump helper with two distinct states, a fixed clock, and a temporary directory. Both calls reported success, but only the second state's archive survived. Replicas sharing a socket directory also share this filename. Create each archive exclusively with a unique name and test that both remain readable. [Archive creation](https://github.com/WillWroble/mtg-kernel/blob/c8b924f0b3/python/tools/entity_net_gpu_v1/gpu_server.py#L224-L233)
+- **A dump failure masks the original out-of-memory error.** If the socket volume fills up, NumPy's write raises before the handler can re-raise the scoring error. The client then receives the filesystem error, hiding the reason scoring failed. Make the dump best effort, log its failure separately, and test that a failed write still produces an out-of-memory reply. The earlier training RSS diagnostic has the same unresolved error-reporting issue. [Scoring error path](https://github.com/WillWroble/mtg-kernel/blob/c8b924f0b3/python/tools/entity_net_gpu_v1/gpu_server.py#L211-L217)
+
+The archive fixture used NumPy with a stubbed node classifier. No GPU out-of-memory event was induced.
