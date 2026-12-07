@@ -70,6 +70,7 @@ MAGIC = b"MTGMZ1\0\0"
 TRAIN_NODES = int(os.environ.get("XGRAPH_TRAIN_NODES", 60_000))
 TRAIN_PAIRS = int(os.environ.get("XGRAPH_TRAIN_PAIRS", 1_000_000))
 LOGIT_CAP = 0.0  # --logit-cap
+DUMP_DIR = Path(".")  # where a scoring batch that runs out of memory saves its largest state
 TEMPERATURE = 1.0  # --temperature
 PPO_CLIP = 0.0  # --ppo-clip
 MINIBATCH = 64  # --minibatch
@@ -208,12 +209,27 @@ def score_batch(model: Model, header: dict, arrays: dict, max_batch: int) -> dic
             held = model.get(header["state"])
             held.net.net.eval()
             t0 = time.perf_counter()
-            l, _, v = outputs(held.net, part, held.node_cache())
+            try:
+                l, _, v = outputs(held.net, part, held.node_cache())
+            except torch.OutOfMemoryError:
+                dump_largest(part)
+                raise
             l, v = (l / TEMPERATURE).float().cpu(), v.float().cpu()
         STATS.add("forward", time.perf_counter() - t0)
         logits += l.tolist()
         values += v.tolist()
     return {"logits": logits, "values": values}
+
+
+def dump_largest(states: list[dict]) -> None:
+    """Saves the state with the most internal nodes (the global attention's tokens) of a batch that ran out
+    of memory, with every state's count, next to the socket: oom-state-TIME.npz."""
+    internal = [int((mz.mz_dataset.node_types(np.asarray(s["ids"], np.int64)) != mz.NodeType.LEAF).sum()) for s in states]
+    big = states[int(np.argmax(internal))]
+    out = DUMP_DIR / f"oom-state-{int(time.time())}.npz"
+    np.savez(out, internal_counts=np.array(internal), **{k: np.asarray(v) for k, v in big.items()})
+    print(f"oom: {len(states)} states, internal nodes max {max(internal)}, median {int(np.median(internal))}; "
+          f"largest saved to {out}", flush=True)
 
 
 def train(model: Model, header: dict, arrays: dict) -> dict:
@@ -332,6 +348,8 @@ def ppo_steps(held: Held, states: list[dict], rows: list[dict], behavior: torch.
 
 
 def serve(path: str, device: str, max_batch: int, stats: float | None = None) -> None:
+    global DUMP_DIR
+    DUMP_DIR = Path(path).parent
     model = Model(device)
     if stats:
         STATS.every = stats
