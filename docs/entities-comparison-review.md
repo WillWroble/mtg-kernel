@@ -580,3 +580,10 @@ No new findings. The launcher maps `basilisk2` to `basilisk-2-pauper`. I verifie
 - **A dump failure masks the original out-of-memory error.** If the socket volume fills up, NumPy's write raises before the handler can re-raise the scoring error. The client then receives the filesystem error, hiding the reason scoring failed. Make the dump best effort, log its failure separately, and test that a failed write still produces an out-of-memory reply. The earlier training RSS diagnostic has the same unresolved error-reporting issue. [Scoring error path](https://github.com/WillWroble/mtg-kernel/blob/c8b924f0b3/python/tools/entity_net_gpu_v1/gpu_server.py#L211-L217)
 
 The archive fixture used NumPy with a stubbed node classifier. No GPU out-of-memory event was induced.
+
+## Follow-up review through `8f9e961d95a2f71ee721cfde12921de78b8c62e0`
+
+- **Qualify the claim about every shared block.** The g115 table gives entities a 1.3 percentage point lead at block 5 (24.0% versus 22.7%) and 2.4 at block 10. At block 25 the Basilisk leads are 8.7 and 6.9 points. The displayed rows support a lead at each listed checkpoint, but the summary overstates its early size. Give the checkpoint ranges explicitly and describe the result as a comparison of these two training runs. [Results tables](https://github.com/WillWroble/mtg-kernel/blob/8f9e961d95a2f71ee721cfde12921de78b8c62e0/docs/entities-matched-ppo-findings.md#against-g115-archon-3)
+- **Narrow the proposed scoring fix.** Splitting a batch can prevent the 83 shorter states from being padded to 5,234 tokens. A single state that exceeds device capacity still fails even in a batch of one. Describe the fix as protection against excess padding and specify how to handle an oversized singleton. [Crash analysis](https://github.com/WillWroble/mtg-kernel/blob/8f9e961d95a2f71ee721cfde12921de78b8c62e0/docs/entities-matched-ppo-findings.md#the-block-181-crash)
+
+This commit adds the findings report only. Both previously reported diagnostic issues remain open. I checked the arithmetic against the published tables. The underlying run-volume results were outside this diff.
